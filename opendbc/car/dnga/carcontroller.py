@@ -214,14 +214,14 @@ class CarController(CarControllerBase):
     apply_steer = apply_dnga_steer_torque_limits(
       new_steer, self.last_steer, CS.out.steeringTorqueEps, blinker_on, self.params
     )
+    if not lat_active and not self.stockLdw:
+      apply_steer = 0
+
     self.steer_rate_limited = new_steer != apply_steer and apply_steer != 0
     self.steer_rate_limited &= not CS.out.steeringPressed
 
     if self.frame % CarControllerParams.STEER_STEP == 0:
-      steer_req = bool(
-        lat_active and CS.out.canValid and CS.lkas_latch
-        and not pcm_cancel_cmd and not CS.out.brakePressed
-      )
+      steer_req = (lat_active or self.stockLdw) and CS.lkas_latch
       can_sends.append(create_can_steer_command(
         self.packer, apply_steer, steer_req,
         self.frame // CarControllerParams.STEER_STEP % 16,
@@ -343,9 +343,11 @@ class CarController(CarControllerBase):
               pass
 
     self.last_candidate = tuple(can_sends)
+    self.last_steer = apply_steer
+
     new_actuators = actuators.as_builder()
-    new_actuators.torque = float(self.last_steer / steer_max_interp) if lat_active else 0.0
-    new_actuators.torqueOutputCan = self.last_steer
+    new_actuators.torque = float(apply_steer / steer_max_interp)
+    new_actuators.torqueOutputCan = apply_steer
     new_actuators.accel = float(actuators.accel) if command is not None and command.enabled else 0.0
 
     self.frame += 1
