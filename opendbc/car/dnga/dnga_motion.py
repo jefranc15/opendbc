@@ -8,8 +8,6 @@ from dataclasses import dataclass
 from math import isfinite
 import time
 
-from cereal import messaging
-
 from opendbc.car.dnga.values import LongitudinalParams as P
 
 
@@ -48,6 +46,7 @@ def _source_name(value):
 class MotionResolver:
   def __init__(self):
     try:
+      from cereal import messaging
       self.sm = messaging.SubMaster([
         "longitudinalPlan", "longitudinalPlanSP", "radarState", "modelV2", "controlsState",
       ])
