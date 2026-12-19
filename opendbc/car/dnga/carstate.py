@@ -5,7 +5,9 @@ import numpy as np
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.dnga.dnga_hybrid_feedback import (\n  apply_hybrid_feedback_frame, initialize_hybrid_feedback_state, toyota_checksum_valid,\n)
+from opendbc.car.dnga.dnga_hybrid_feedback import (
+  apply_hybrid_feedback_frame, initialize_hybrid_feedback_state, toyota_checksum_valid,
+)
 from opendbc.car.dnga.values import DBC, HUD_MULTIPLIER
 from opendbc.car.interfaces import CarStateBase
 
