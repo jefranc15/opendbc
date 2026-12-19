@@ -5,7 +5,7 @@ import numpy as np
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.dnga.dnga_hybrid_feedback import apply_hybrid_feedback_frame, initialize_hybrid_feedback_state
+from opendbc.car.dnga.dnga_hybrid_feedback import (\n  apply_hybrid_feedback_frame, initialize_hybrid_feedback_state, toyota_checksum_valid,\n)
 from opendbc.car.dnga.values import DBC, HUD_MULTIPLIER
 from opendbc.car.interfaces import CarStateBase
 
@@ -116,6 +116,8 @@ class CarState(CarStateBase):
     self.stock_acc_request_is_accel = False
     self.stock_acc_request_is_decel = False
     self.stock_acc_request_rx_frame = -1000000
+    self.v61_camera_brake = None
+    self.v61_camera_acc = None
 
     # ACC MAIN is momentary on this Yaris Cross. Availability is therefore a
     # local latch; reading it back from 0x273 would create feedback from our own
@@ -127,31 +129,44 @@ class CarState(CarStateBase):
     # Raw bus-1 signals retained from the tested DragonPilot port.
     self.gas_raw_277 = 0
     self.gas_raw_277_seen = False
+    self.gas_rx_frame_277 = -1000000
     self.engine_rpm_raw_037 = 0
+    self.engine_rpm_rx_frame_037 = -1000000
+    self.speed_rx_frame = -1000000
+    self.brake_rx_frame = -1000000
 
     initialize_hybrid_feedback_state(self)
 
   def update_raw_can(self, can_packets, frame):
-    """Observe raw bus-1 hybrid data and stock-camera bus-2 frames."""
+    """Observe checksum-valid primary frames, HEV feedback and stock camera requests."""
     for _, frames in can_packets:
       for msg in frames:
         address, dat, src = msg
-        if src == 1 and address == 0x277:
-          dat = bytes(dat)
-          if len(dat) >= 3:
+        dat = bytes(dat)
+
+        if src == 0 and address in (0x1A0, 0x0A1):
+          valid = len(dat) == 8 and toyota_checksum_valid(address, dat)
+          field = "speed_rx_frame" if address == 0x1A0 else "brake_rx_frame"
+          setattr(self, field, frame if valid else -1000000)
+
+        elif src == 1 and address == 0x277:
+          self.gas_rx_frame_277 = -1000000
+          if len(dat) == 8 and toyota_checksum_valid(address, dat):
             self.gas_raw_277 = int.from_bytes(dat[1:3], "big")
             self.gas_raw_277_seen = True
+            self.gas_rx_frame_277 = frame
 
         elif src == 1 and address == 0x037:
-          dat = bytes(dat)
           if len(dat) >= 5:
             self.engine_rpm_raw_037 = decode_engine_rpm_037(int.from_bytes(dat[3:5], "big"))
+            self.engine_rpm_rx_frame_037 = frame
 
         elif src == 1 and address in (0x08C, 0x125, 0x12A, 0x275, 0x2C9):
           apply_hybrid_feedback_frame(self, frame, address, dat)
 
         elif src == 2 and address == 0x271:
           decoded = decode_stock_acc_brake_271(dat)
+          self.v61_camera_brake = (frame, decoded)
           if decoded is not None:
             state, pump, magnitude, decel = decoded
             self.stock_acc_brake_state = state
@@ -162,6 +177,7 @@ class CarState(CarStateBase):
 
         elif src == 2 and address == 0x273:
           decoded = decode_stock_acc_cmd_273(dat)
+          self.v61_camera_acc = (frame, decoded)
           if decoded is not None:
             enabled, lead, is_accel, is_decel, acc_cmd_kph = decoded
             self.stock_acc_request_enabled = enabled

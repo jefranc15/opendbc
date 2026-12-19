@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 
 from numpy import clip, interp
-from cereal import messaging
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.dnga.values import BrakeState, CarControllerParams, LongitudinalParams as P
 from opendbc.car.dnga.dnga_hybrid_feedback import hybrid_feedback_snapshot
@@ -209,6 +208,7 @@ class PropulsionState:
 
 class LongitudinalController:
   def __init__(self):
+    self.new_radar = True
     self.prev_enabled = False
     self._reset(0, 0.0)
     self.plan_source = ""
@@ -218,12 +218,12 @@ class LongitudinalController:
     self.plan_lead_accel = 0.0
     self.plan_turn_speed = 0.0
     self.plan_has_lead = False
+    # Retain the native 17-point speed trajectory for the V6.2 0x273
+    # reference experiment.  The active controller validates its shape and
+    # values before use; the inherited V5/V6 hydraulic policy does not consume
+    # this tuple.
+    self.plan_speeds = ()
     self.plan_frame = -1000000
-    # sunnypilot publishes the selected non-lead cruise context separately.
-    # sccVision is the semantic equivalent of DragonPilot's "turn" source.
-    self.plan_sp_source = ""
-    self.plan_sp_turn_speed = 0.0
-    self.plan_sp_frame = -1000000
     self.lead0_status = False
     self.lead0_drel = 0.0
     self.lead0_vrel = 0.0
@@ -231,18 +231,6 @@ class LongitudinalController:
     self.lead1_drel = 0.0
     self.lead1_vrel = 0.0
     self.radar_frame = -1000000
-    try:
-      self.plan_sm = messaging.SubMaster(["longitudinalPlan"])
-    except Exception:
-      self.plan_sm = None
-    try:
-      self.plan_sp_sm = messaging.SubMaster(["longitudinalPlanSP"])
-    except Exception:
-      self.plan_sp_sm = None
-    try:
-      self.radar_sm = messaging.SubMaster(["radarState"])
-    except Exception:
-      self.radar_sm = None
 
   def _reset(self, frame, a_ego):
     """Reset engagement-local longitudinal state; subscriber history survives."""
@@ -286,13 +274,6 @@ class LongitudinalController:
     self.near_set_coast_counter = 0
     self.near_set_coast_active = False
 
-  def _start_staged_release(self, frame):
-    """Start stock-observed release framing and feedback-gated propulsion handoff."""
-    self.handoff_pending = True
-    self.handoff_ready_counter = 0
-    self.release_pump_until_frame = max(self.release_pump_until_frame, frame + P.RELEASE_PUMP_FRAMES)
-    self.release_lead_until_frame = max(self.release_lead_until_frame, frame + P.RELEASE_LEAD_HOLD_FRAMES)
-    self.speed_offset = min(0.0, self.speed_offset)
 
   def _clear_hydraulic(self, frame, reentry=True):
     self.apply_brake = 0.0
@@ -310,59 +291,6 @@ class LongitudinalController:
     self.stop_guard_latched = False
     if reentry:
       self.brake_reentry_frame = frame + P.REENTRY_BLOCK_FRAMES
-
-  def _update_messages(self, frame):
-    if self.plan_sm is not None:
-      try:
-        self.plan_sm.update(0)
-        if self.plan_sm.updated["longitudinalPlan"]:
-          long_plan = self.plan_sm["longitudinalPlan"]
-          self.plan_source = normalize_plan_source(getattr(long_plan, "longitudinalPlanSource", ""))
-          self.plan_has_lead = bool(getattr(long_plan, "hasLead", False))
-          self.plan_turn_speed = float(getattr(long_plan, "visionTurnSpeed", 0.0))
-          plan_accels = getattr(long_plan, "accels", [])
-          if len(plan_accels) > 0:
-            self.plan_accel = float(plan_accels[0])
-            self.plan_accel_next = float(plan_accels[1]) if len(plan_accels) > 1 else self.plan_accel
-
-            # The first 13 points span about 1.4 s on this 0.8.13 plan.
-            # Preserve separate bounded lookaheads for curves and lead braking
-            # so neither path needs to wait for accels[0:2] to turn negative.
-            curve_count = min(len(plan_accels), P.CURVE_LOOKAHEAD_COUNT)
-            self.plan_curve_accel = min(float(plan_accels[i]) for i in range(curve_count))
-            lead_count = min(len(plan_accels), P.LEAD_LOOKAHEAD_COUNT)
-            self.plan_lead_accel = min(float(plan_accels[i]) for i in range(lead_count))
-          self.plan_frame = frame
-      except Exception:
-        pass
-    # Keep sunnypilot's optional SP plan independent from the primary plan.
-    if self.plan_sp_sm is not None:
-      try:
-        self.plan_sp_sm.update(0)
-        if self.plan_sp_sm.updated["longitudinalPlanSP"]:
-          long_plan_sp = self.plan_sp_sm["longitudinalPlanSP"]
-          self.plan_sp_source = normalize_plan_source(getattr(long_plan_sp, "longitudinalPlanSource", ""))
-          self.plan_sp_turn_speed = float(getattr(long_plan_sp.smartCruiseControl.vision, "vTarget", 0.0))
-          self.plan_sp_frame = frame
-      except Exception:
-        pass
-
-    if self.radar_sm is not None:
-      try:
-        self.radar_sm.update(0)
-        if self.radar_sm.updated["radarState"]:
-          radar_state = self.radar_sm["radarState"]
-          lead0 = radar_state.leadOne
-          lead1 = radar_state.leadTwo
-          self.lead0_status = bool(lead0.status)
-          self.lead0_drel = float(lead0.dRel)
-          self.lead0_vrel = float(lead0.vRel)
-          self.lead1_status = bool(lead1.status)
-          self.lead1_drel = float(lead1.dRel)
-          self.lead1_vrel = float(lead1.vRel)
-          self.radar_frame = frame
-      except Exception:
-        pass
 
   def _get_plan(self, frame, apply_accel):
     # The MPC may select cruise as its limiting trajectory while hasLead is true.
@@ -386,25 +314,12 @@ class LongitudinalController:
         max(0.0, -anticipated_lead_accel),
       )
 
-    # Current sunnypilot selects vision/map/SLA cruise context in
-    # longitudinalPlanSP. Only sccVision maps to DragonPilot's turn authority.
-    plan_sp_fresh = frame - self.plan_sp_frame <= P.PLAN_MAX_AGE_FRAMES
-    effective_source = self.plan_source if plan_fresh else ""
-    turn_speed = self.plan_turn_speed if plan_fresh else 0.0
-    if plan_sp_fresh:
-      if self.plan_sp_source == "sccvision":
-        effective_source = "turn"
-        turn_speed = self.plan_sp_turn_speed
-      elif self.plan_sp_source in ("sccmap", "speedlimitassist"):
-        effective_source = self.plan_sp_source
-        turn_speed = 0.0
-
     # VisionTurnController often knows about the corner before accels[0:2]
     # become negative. When it is the selected no-lead source, bring forward a
     # bounded fraction of the most negative ~1.4 s plan point. V4.3.1 may
     # additionally add a mild curve-only 0x21 request when the vehicle remains
     # well above the vision turn speed.
-    curve_active = plan_fresh and (effective_source == "turn") and (not planner_reports_lead)
+    curve_active = plan_fresh and (self.plan_source == "turn") and (not planner_reports_lead)
     if curve_active:
       anticipated_curve_accel = min(
         planner_accel_request,
@@ -418,9 +333,9 @@ class LongitudinalController:
       planner_reports_lead,
       planner_accel_request,
       planner_brake_request,
-      effective_source,
+      self.plan_source if plan_fresh else "",
       curve_active,
-      turn_speed if curve_active else 0.0,
+      self.plan_turn_speed if plan_fresh else 0.0,
       lead_lookahead_brake,
     )
 
@@ -441,9 +356,9 @@ class LongitudinalController:
     closing_speed = max(0.0, -selected_lead_vrel)
     ttc = selected_lead_drel / closing_speed if selected_lead_status and closing_speed > 0.1 else 999.0
     selected_lead_speed = max(0.0, CS.out.vEgo + selected_lead_vrel)
-    if lead:
+    if lead and self.new_radar:
       self.lead_counter = min(self.lead_counter + 1, P.LEAD_TRUST_COUNT)
-    else:
+    elif not lead:
       self.lead_counter = 0
     trusted_lead = self.lead_counter >= P.LEAD_TRUST_COUNT
     urgent_lead = self.lead_counter >= P.URGENT_LEAD_COUNT
@@ -460,9 +375,9 @@ class LongitudinalController:
       and (P.STOP_HOLD_MIN_DISTANCE <= selected_lead_drel <= P.STOP_HOLD_MAX_DISTANCE)
       and (selected_lead_speed <= P.STOPPED_LEAD_MAX_SPEED)
     )
-    if stopped_lead_candidate:
+    if stopped_lead_candidate and self.new_radar:
       self.stopped_lead_counter = min(self.stopped_lead_counter + 1, P.STOP_LEAD_TRUST_COUNT)
-    else:
+    elif not stopped_lead_candidate:
       self.stopped_lead_counter = 0
     trusted_stopped_lead = self.stopped_lead_counter >= P.STOP_LEAD_TRUST_COUNT
     return LeadState(
@@ -494,117 +409,6 @@ class LongitudinalController:
 
     return SessionState(control_allowed, session_enabled, gas_override, feedback, feedback_clean)
 
-  def _update_stop_guard(self, CS, frame, planner_brake, moving_allowed, lead_state):
-    """Use validated camera braking or planner-confirmed closing geometry as a brake-only floor."""
-    stock_brake_rx_frame = int(getattr(CS, "stock_acc_brake_rx_frame", -1000000))
-    stock_acc_rx_frame = int(getattr(CS, "stock_acc_request_rx_frame", -1000000))
-    stock_brake_fresh = 0 <= frame - stock_brake_rx_frame <= P.STOCK_FRAME_MAX_AGE
-    stock_acc_fresh = 0 <= frame - stock_acc_rx_frame <= P.STOCK_FRAME_MAX_AGE
-    stock_brake_request = float(clip(getattr(CS, "stock_acc_brake_decel", 0.0), 0.0, P.STOP_BRAKE_MAX))
-    stock_brake_pair_valid = (
-      stock_brake_fresh
-      and stock_acc_fresh
-      and (int(getattr(CS, "stock_acc_brake_state", 0)) == BrakeState.BRAKING)
-      and bool(getattr(CS, "stock_acc_request_enabled", False))
-      and bool(getattr(CS, "stock_acc_request_lead", False))
-      and bool(getattr(CS, "stock_acc_request_is_decel", False))
-      and (not bool(getattr(CS, "stock_acc_request_is_accel", False)))
-      and (stock_brake_request >= P.STOP_GUARD_MIN_STOCK_BRAKE)
-    )
-    stock_brake_base_context = (
-      moving_allowed
-      and stock_brake_pair_valid
-      and lead_state.status
-      and (lead_state.visible or lead_state.relevant)
-      and (CS.out.vEgo <= P.STOCK_BRAKE_MAX_SPEED)
-      and (0.0 < lead_state.distance <= P.STOCK_BRAKE_MAX_DISTANCE)
-    )
-    stock_brake_entry_context = (
-      stock_brake_base_context
-      and (lead_state.relative_speed <= P.STOCK_BRAKE_MAX_OPENING)
-    )
-    stock_brake_continue_context = (
-      stock_brake_base_context
-      and (lead_state.relative_speed <= P.STOCK_BRAKE_RELEASE_MAX_OPENING)
-    )
-
-    # A fresh, checksum-valid stock 0x271+0x273 brake pair is direct brake
-    # evidence. Once admitted, keep authority through brief radar vRel noise;
-    # the stock camera returning out of BRAKING/DECEL releases immediately.
-    if not moving_allowed or not stock_brake_pair_valid:
-      self.stock_brake_guard_active = False
-      self.stock_brake_release_counter = 0
-    elif self.stock_brake_guard_active:
-      if stock_brake_continue_context:
-        self.stock_brake_release_counter = 0
-      else:
-        self.stock_brake_release_counter = min(
-          self.stock_brake_release_counter + 1,
-          P.STOCK_BRAKE_RELEASE_COUNT,
-        )
-        if self.stock_brake_release_counter >= P.STOCK_BRAKE_RELEASE_COUNT:
-          self.stock_brake_guard_active = False
-          self.stock_brake_release_counter = 0
-    elif stock_brake_entry_context:
-      self.stock_brake_guard_active = True
-      self.stock_brake_release_counter = 0
-
-    stock_brake_entry = self.stock_brake_guard_active
-    stock_brake_guard = self.stock_brake_guard_active
-    predictive_stop_context = (
-      moving_allowed
-      and lead_state.relevant
-      and lead_state.status
-      and (CS.out.vEgo <= P.STOP_GUARD_MAX_SPEED)
-      and (0.0 < lead_state.distance <= P.STOP_GUARD_MAX_DISTANCE)
-      and (lead_state.closing_speed >= P.PREDICTIVE_MIN_CLOSING)
-      and (lead_state.ttc <= P.PREDICTIVE_MAX_TTC)
-      and (lead_state.speed <= P.PREDICTIVE_MAX_LEAD_SPEED)
-    )
-    # The radar/model fallback is not direct actuator evidence, so require
-    # matching negative planner intent rather than the downstream PID.
-    predictive_stop_entry = predictive_stop_context and planner_brake >= P.PREDICTIVE_MIN_PLANNER_BRAKE
-    if predictive_stop_entry:
-      self.predictive_entry_counter = min(self.predictive_entry_counter + 1, P.PREDICTIVE_ENTRY_COUNT)
-    else:
-      self.predictive_entry_counter = 0
-    predictive_stop_confirmed = self.predictive_entry_counter >= P.PREDICTIVE_ENTRY_COUNT
-    stop_guard_entry = stock_brake_entry or predictive_stop_confirmed
-    relative_brake_request = (
-      relative_stop_request(CS.out.vEgo, lead_state.distance, lead_state.closing_speed)
-      if predictive_stop_context
-      else 0.0
-    )
-    stock_smooth_request = (
-      smooth_stock_brake_request(
-        CS.out.vEgo,
-        lead_state.distance,
-        lead_state.closing_speed,
-        stock_brake_request,
-      )
-      if stock_brake_guard
-      else 0.0
-    )
-    stop_guard_request = stock_smooth_request if stock_brake_guard else relative_brake_request
-    stop_completion_guard = (
-      self.stop_guard_latched
-      and lead_state.relevant
-      and lead_state.status
-      and (not CS.out.standstill)
-      and (CS.out.vEgo <= P.SNG_ARM_SPEED)
-      and (0.0 < lead_state.distance <= P.STOP_COMPLETION_MAX_DISTANCE)
-      and (lead_state.speed <= P.STOP_COMPLETION_MAX_LEAD_SPEED)
-    )
-    stop_guard_authority = stock_brake_guard or predictive_stop_context or stop_completion_guard
-    return StopGuard(
-      stock_brake_request,
-      stock_brake_guard,
-      predictive_stop_confirmed,
-      stop_guard_entry,
-      stop_guard_request,
-      stop_completion_guard,
-      stop_guard_authority,
-    )
 
   def _update_stop_hold(self, CS, frame, session, apply_accel, plan, lead_state):
     # Resume requires sustained lead motion and positive demand; PID alone
@@ -664,7 +468,7 @@ class LongitudinalController:
       self.release_lead_until_frame = max(self.release_lead_until_frame, frame + P.RELEASE_LEAD_HOLD_FRAMES)
     return sng_release_active
 
-  def _apply_brake_target(self, raw_target_brake, brake_floor, brake_cap, emergency_closing, critical_closing, guard):
+  def _apply_brake_target(self, raw_target_brake, brake_floor, brake_cap, emergency_closing, critical_closing, guard, normal_step=None):
     if guard.stock_active:
       if emergency_closing or critical_closing or self.urgent_brake:
         filter_up = P.EMERGENCY_BRAKE_FILTER_UP
@@ -681,6 +485,8 @@ class LongitudinalController:
     else:
       filter_up = P.BRAKE_FILTER_UP
       step_up = P.BRAKE_STEP_UP_URGENT if self.urgent_brake else P.BRAKE_STEP_UP
+      if normal_step is not None and not (self.urgent_brake or critical_closing) and self.filtered_aego > P.DECEL_GOVERNOR_START:
+        step_up = normal_step
     filter_alpha = filter_up if raw_target_brake > self.brake_target else P.BRAKE_FILTER_DOWN
     self.brake_target += filter_alpha * (raw_target_brake - self.brake_target)
     self.brake_target = float(clip(self.brake_target, brake_floor, brake_cap))
@@ -1075,44 +881,6 @@ class LongitudinalController:
       brake.pump = -0.4
       brake.magnitude = 4 << 8 | 200
 
-  def _update_handoff_feedback(self, session, propulsion, brake):
-    """Use HEV feedback only when crossing from deceleration to propulsion."""
-    decel_commanded = (
-      brake.hydraulic
-      or brake.sng_release
-      or (propulsion.accel <= -P.DECEL_DEADBAND)
-      or (self.speed_offset < -P.SPEED_OFFSET_EPS)
-    )
-    if decel_commanded:
-      self.handoff_pending = True
-      self.handoff_ready_counter = 0
-
-    if not session.enabled:
-      self.handoff_pending = False
-      self.handoff_ready_counter = 0
-      propulsion.ramp_ready = True
-      return
-
-    ready_candidate = (
-      self.handoff_pending
-      and (not brake.hydraulic)
-      and (not brake.sng_release)
-      and (propulsion.accel > -P.DECEL_DEADBAND)
-      and (self.speed_offset >= -P.SPEED_OFFSET_EPS)
-      and session.feedback_clean
-      and session.feedback["brakes_clear"]
-      and session.feedback["torque_ramp_ready"]
-    )
-    if ready_candidate:
-      self.handoff_ready_counter = min(self.handoff_ready_counter + 1, P.HYBRID_READY_COUNT)
-    elif self.handoff_pending:
-      self.handoff_ready_counter = 0
-
-    if self.handoff_pending and self.handoff_ready_counter >= P.HYBRID_READY_COUNT:
-      self.handoff_pending = False
-      self.handoff_ready_counter = 0
-
-    propulsion.ramp_ready = not self.handoff_pending
 
   def _update_low_speed_arm(self, CS, frame, session, propulsion, brake):
     propulsion.low_speed_request = (
@@ -1313,36 +1081,6 @@ class LongitudinalController:
       brake.magnitude,
     )
 
-  def _update_near_set_coast(self, CS, plan, lead_state, apply_accel):
-    """Hold a tiny coast bias when planner/PID disagree near the cruise setpoint."""
-    speed_error = CS.out.cruiseState.speed - CS.out.vEgo
-    context = (
-      plan.fresh
-      and plan.source == "cruise"
-      and (not plan.has_lead)
-      and (not lead_state.relevant)
-      and (CS.out.vEgo >= P.NEAR_SET_COAST_MIN_SPEED)
-      and (abs(speed_error) <= P.NEAR_SET_COAST_BAND)
-      and (plan.accel <= P.NEAR_SET_COAST_PLAN_MAX)
-    )
-
-    if self.near_set_coast_active:
-      if (
-        (not context)
-        or apply_accel >= P.NEAR_SET_COAST_PID_RELEASE
-      ):
-        self.near_set_coast_active = False
-        self.near_set_coast_counter = 0
-    else:
-      if context and apply_accel <= P.NEAR_SET_COAST_PID_ENTRY:
-        self.near_set_coast_counter = min(self.near_set_coast_counter + 1, P.NEAR_SET_COAST_COUNT)
-      else:
-        self.near_set_coast_counter = 0
-      if self.near_set_coast_counter >= P.NEAR_SET_COAST_COUNT:
-        self.near_set_coast_active = True
-        self.near_set_coast_counter = 0
-
-    return self.near_set_coast_active
 
 
   def _update_propulsion(self, CS, frame, session, apply_accel, plan, lead_state, brake):
@@ -1378,7 +1116,11 @@ class LongitudinalController:
 
     near_set_coast = self._update_near_set_coast(CS, plan, lead_state, apply_accel)
 
-    if plan.fresh:
+    moving_request = self.motion is not None and not self.in_sng
+    if moving_request:
+      propulsion.accel = self.motion.accel
+      propulsion.positive_agreement = self.motion.accel > 0.0
+    elif plan.fresh:
       if near_set_coast:
         propulsion.accel = -P.NEAR_SET_COAST_DECEL
       elif plan.accel < 0.0 and (lead_state.relevant or plan.curve_active or set_speed_decel):
@@ -1392,7 +1134,7 @@ class LongitudinalController:
       self.near_set_coast_counter = 0
       propulsion.accel = apply_accel if apply_accel >= 0.0 else 0.0
 
-    self._update_handoff_feedback(session, propulsion, brake)
+    self._update_handoff_feedback(session, propulsion, brake, CS, frame)
     propulsion.blocked = (
       brake.hydraulic
       or brake.sng_release
@@ -1402,7 +1144,9 @@ class LongitudinalController:
       or propulsion.engagement_guard
     )
 
-    if plan.has_lead and plan.fresh:
+    if moving_request:
+      self.lead_accel_counter = P.LEAD_ACCEL_CONFIRM_COUNT
+    elif plan.has_lead and plan.fresh:
       if plan.accel >= P.PLANNER_ACCEL_ENTRY and apply_accel > 0.0:
         self.lead_accel_counter = min(self.lead_accel_counter + 1, P.LEAD_ACCEL_CONFIRM_COUNT)
       else:
@@ -1413,34 +1157,14 @@ class LongitudinalController:
 
     self._update_low_speed_arm(CS, frame, session, propulsion, brake)
     self._check_overshoot(CS, frame, session, propulsion, lead_state, brake)
-    propulsion.accel_cap = distance_profile(int(clip(getattr(CS, "op_distance_val", 1), 0, 2)))[2]
+    # Keep the most conservative prior moving lead cap, independent of bars.
+    propulsion.accel_cap = (distance_profile(2)[2] if moving_request else
+                            distance_profile(int(clip(getattr(CS, "op_distance_val", 1), 0, 2)))[2])
+    previous_offset = self.speed_offset
     self._update_speed_offset(CS, frame, session, propulsion, plan, brake)
+    if moving_request and self.restart_limited:
+      # The trial can only constrain an existing positive request.
+      step = 0. if self.restart_hold else P.ACCEL_OFFSET_STEP_UP
+      self.speed_offset = min(self.speed_offset, P.LOW_SPEED_OFFSET_CAP, max(0., previous_offset) + step)
     return self._build_command(CS, frame, session, plan, lead_state, brake, propulsion)
 
-  def update(self, enabled, CS, frame, accel, pcm_cancel_cmd, lead):
-    apply_accel = clip(accel, -3.0, 1.5)
-    engagement_edge = enabled and (not self.prev_enabled)
-    if engagement_edge:
-      self._reset(frame, float(CS.out.aEgo))
-      self.block_brake_until_frame = frame + 50
-      self.low_speed_guard_until_frame = frame + P.LOW_SPEED_ENGAGEMENT_GUARD_FRAMES
-    self.prev_enabled = enabled
-    if frame % CarControllerParams.ACC_STEP:
-      return None
-    self._update_messages(frame)
-    plan = self._get_plan(frame, apply_accel)
-    lead_state = self._update_lead(CS, frame, lead, plan)
-    session = self._update_session(enabled, CS, frame, pcm_cancel_cmd)
-    # If a new engagement begins while the HEV is visibly still braking or
-    # carrying strong negative torque, treat that as a handoff too. This gates
-    # only positive target buildup; the ACC session remains enabled.
-    if (
-      engagement_edge
-      and session.feedback_clean
-      and ((not session.feedback["brakes_clear"]) or (not session.feedback["torque_ramp_ready"]))
-    ):
-      self.handoff_pending = True
-      self.handoff_ready_counter = 0
-    brake = self._update_hydraulic(CS, frame, session, apply_accel, plan, lead_state)
-    self._encode_brake(CS, session.enabled, brake)
-    return self._update_propulsion(CS, frame, session, apply_accel, plan, lead_state, brake)

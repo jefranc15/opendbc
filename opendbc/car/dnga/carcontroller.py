@@ -1,3 +1,6 @@
+import json
+from math import isfinite
+
 from numpy import clip, interp
 
 from opendbc.can import CANPacker
@@ -9,9 +12,22 @@ from opendbc.car.dnga.dngacan import (
   dnga_create_hud,
 )
 from opendbc.car.dnga.dnga_hybrid_feedback import hybrid_brake_feedback_state, hybrid_feedback_snapshot
-from opendbc.car.dnga.longitudinal import LongitudinalController, R2_MOVING_MIN_SPEED
+from opendbc.car.dnga.longitudinal import (
+  LongitudinalController,
+  R2_MOVING_MIN_SPEED,
+  R2_TARGET_GAP_MAX_KPH,
+  V63_RECOVERY_EPS_KPH,
+  V63_RECOVERY_STEP_KPH,
+  V62_TARGET_HORIZON_S,
+)
+from opendbc.car.dnga.stock_release_observer import compare as compare_stock_release
 from opendbc.car.dnga.values import BrakeState, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
+
+try:
+  from openpilot.common.swaglog import cloudlog
+except Exception:
+  cloudlog = None
 
 
 def apply_dnga_steer_torque_limits(apply_torque, apply_torque_last, driver_torque, blinker_on, limits):
@@ -47,12 +63,55 @@ class CarController(CarControllerBase):
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.stockLdw = False
     self.longitudinal = LongitudinalController()
+    self.v62_last_log_signature = None
+    self.v62_log_error_reported = False
+    self.last_candidate = ()
+
+  def _remember_sent_reference(self, command, CS, accel_data):
+    """Remember the packed candidate target. This is not an ECU acknowledgement."""
+    moving = bool(command.enabled and CS.out.canValid and
+                  not CS.out.standstill and isfinite(CS.out.vEgo) and
+                  CS.out.vEgo >= R2_MOVING_MIN_SPEED and
+                  not getattr(CS.out, "gasPressed", False) and
+                  not getattr(CS.out, "brakePressed", False) and
+                  not self.longitudinal.sng_armed and
+                  not self.longitudinal.stop_hold and
+                  self.longitudinal.sng_release_count == 0)
+    # Carry the encoded reference across a moving -> low speed transition
+    # only for a continuous 0x21 cycle. HOLD and CREEPING stay independent.
+    carry = (command.enabled and CS.out.canValid and not CS.out.standstill
+             and command.brake_state == BrakeState.BRAKING
+             and not (CS.out.gasPressed or CS.out.brakePressed)
+             and (moving or self.longitudinal.boundary_target is not None))
+    self.longitudinal.boundary_target = (int.from_bytes(bytes(accel_data)[2:4], 'big') / 360.
+                                         if carry and len(accel_data) == 8 else None)
+    if not moving or len(accel_data) != 8:
+      self.longitudinal.v66_last_sent_reference_mps = None
+      self.longitudinal.v66_last_sent_was_braking = False
+      return
+    # ACC_CMD is unsigned big-endian hundredths of a km/h at bytes 2-3.
+    sent_speed = int.from_bytes(bytes(accel_data)[2:4], "big") / 360.0
+    self.longitudinal.v66_last_sent_reference_mps = sent_speed
+    self.longitudinal.v66_last_sent_was_braking = command.brake_state == BrakeState.BRAKING
+    self.longitudinal.v62_command_reference_mps = sent_speed
+    gap_kph = max(0.0, (float(CS.out.vEgo) - sent_speed) * 3.6)
+    self.longitudinal.v62_applied_gap_kph = gap_kph
+    if self.longitudinal.v63_recovery_active:
+      self.longitudinal.v63_recovery_reference_mps = sent_speed
+      self.longitudinal.v62_release_reference_mps = sent_speed
+      self.longitudinal.v63_recovery_complete = gap_kph <= V63_RECOVERY_EPS_KPH
+      self.longitudinal.r2_gap_kph = gap_kph
+    elif command.brake_state == BrakeState.BRAKING and self.longitudinal.r2_moving:
+      self.longitudinal.v62_cycle_reference_mps = sent_speed
+      self.longitudinal.v62_release_reference_mps = sent_speed
+      self.longitudinal.r2_gap_kph = gap_kph
 
   def _apply_brake_propulsion_interlock(self, command, CS, frame):
     """Final physical-brake acceleration veto for the selected controller.
 
     0x275 brake request plus 0x08C friction remain a hard physical-braking
-    acceleration veto. Raw torque request/actual channels have no authority.
+    acceleration veto. The controller also checks four raw observations
+    during handoff. The limited candidate is for offline evaluation only.
     """
     feedback = hybrid_feedback_snapshot(CS, frame)
     fresh, physical_braking = hybrid_brake_feedback_state(feedback)
@@ -74,7 +133,8 @@ class CarController(CarControllerBase):
       and not self.longitudinal.sng_armed
       and not self.longitudinal.stop_hold
       and self.longitudinal.sng_release_count == 0
-      and (self.longitudinal.r2_moving or frame < self.longitudinal.r2_release_until_frame)
+      and (self.longitudinal.r2_moving or self.longitudinal.v63_recovery_active or
+           frame < self.longitudinal.r2_release_until_frame)
     )
 
     if physical_braking:
@@ -83,11 +143,27 @@ class CarController(CarControllerBase):
       self.longitudinal.handoff_ready_counter = 0
       self.longitudinal.kinematic_ready_counter = 0
 
-    if hydraulic or release_pump:
+    # Disabled commands already carry the base controller's explicit disabled
+    # framing. Do not replace their target with vEgo in the release interlock.
+    if not command.enabled:
+      return command
+
+    if hydraulic:
       command.is_accel = False
       command.is_decel = True
       if not moving_brake_phase:
         # Preserve prior SNG and legacy hydraulic CAN behavior.
+        command.speed = float(CS.out.vEgo)
+        self.longitudinal.speed_offset = 0.0
+    elif release_pump:
+      command.is_accel = False
+      if moving_brake_phase and self.longitudinal.v63_recovery_active:
+        # The moving V6.3 pump tail is an actuator-release phase.  Preserve its
+        # bounded target recovery and keep both 0x273 mode bits neutral.
+        command.is_decel = False
+      else:
+        # Preserve historical low-speed/SNG release behavior.
+        command.is_decel = True
         command.speed = float(CS.out.vEgo)
         self.longitudinal.speed_offset = 0.0
     elif not fresh or physical_braking or self.longitudinal.handoff_pending:
@@ -95,114 +171,182 @@ class CarController(CarControllerBase):
       # inherited HEV handoff and brake-feedback gates allow propulsion.
       command.is_accel = False
       command.is_decel = False
-      command.speed = float(CS.out.vEgo)
+      if not (moving_brake_phase and self.longitudinal.v63_recovery_active):
+        command.speed = float(CS.out.vEgo)
       self.longitudinal.speed_offset = 0.0
 
+    # A neutral post-brake reference must not chase an unexplained rise beyond
+    # SET. Apply this after the mode interlock so READY preparation and the
+    # pump tail share the same boundary. Keep the existing 10.7 km/h maximum
+    # reference gap if SET changes suddenly while a cycle is in progress.
+    if (moving_brake_phase and not hydraulic and
+        self.longitudinal.v63_recovery_active and self.longitudinal.handoff_pending and
+        CS.out.canValid and isfinite(CS.out.cruiseState.speed) and
+        CS.out.cruiseState.speed > 0.0 and isfinite(CS.out.vEgo) and
+        CS.out.vEgo > CS.out.cruiseState.speed):
+      floor = max(0.0, CS.out.vEgo - R2_TARGET_GAP_MAX_KPH / 3.6)
+      command.speed = min(command.speed, max(CS.out.cruiseState.speed, floor))
+      command.is_accel = False
+      command.is_decel = False
+
+    previous = getattr(self.longitudinal, 'boundary_target', None)
+    if (previous is not None and command.brake_state == BrakeState.BRAKING
+        and not CS.out.standstill and not (CS.out.gasPressed or CS.out.brakePressed)):
+      floor = max(0., CS.out.vEgo - R2_TARGET_GAP_MAX_KPH / 3.6)
+      command.speed = max(floor, min(command.speed, previous + V63_RECOVERY_STEP_KPH / 3.6))
     return command
 
   def update(self, CC, CC_SP, CS, now_nanos):
-    del CC_SP, now_nanos
+    del CC_SP
 
-    enabled = CC.enabled
-    lat_active = CC.latActive
-    long_active = CC.longActive
+    enabled = bool(CC.enabled)
+    lat_active = bool(CC.latActive)
+    long_active = bool(CC.longActive)
     actuators = CC.actuators
-    pcm_cancel_cmd = CC.cruiseControl.cancel
+    pcm_cancel_cmd = bool(CC.cruiseControl.cancel)
     hud_control = CC.hudControl
-
     can_sends = []
 
     steer_max_interp = interp(CS.out.vEgo, self.params.STEER_BP, self.params.STEER_LIM_TORQ)
     steer_max_interp = max(1.0, steer_max_interp)
     new_steer = int(round(actuators.torque * steer_max_interp))
     blinker_on = CS.out.leftBlinker != CS.out.rightBlinker
-
     apply_steer = apply_dnga_steer_torque_limits(
-      new_steer,
-      self.last_steer,
-      CS.out.steeringTorqueEps,
-      blinker_on,
-      self.params,
+      new_steer, self.last_steer, CS.out.steeringTorqueEps, blinker_on, self.params
     )
-    if not lat_active and not self.stockLdw:
-      apply_steer = 0
-
     self.steer_rate_limited = new_steer != apply_steer and apply_steer != 0
     self.steer_rate_limited &= not CS.out.steeringPressed
 
     if self.frame % CarControllerParams.STEER_STEP == 0:
-      steer_req = (lat_active or self.stockLdw) and CS.lkas_latch
-      can_sends.append(
-        create_can_steer_command(
-          self.packer,
-          apply_steer,
-          steer_req,
-          self.frame // CarControllerParams.STEER_STEP % 16,
-        )
+      steer_req = bool(
+        lat_active and CS.out.canValid and CS.lkas_latch
+        and not pcm_cancel_cmd and not CS.out.brakePressed
       )
+      can_sends.append(create_can_steer_command(
+        self.packer, apply_steer, steer_req,
+        self.frame // CarControllerParams.STEER_STEP % 16,
+      ))
+      self.last_steer = apply_steer if steer_req else 0
 
-    # Keep the visible SET/RES session alive during a driver-gas override even
-    # when sunnypilot drops longActive. The DNGA longitudinal controller still
-    # blocks all OP longitudinal actuation while gas is pressed.
     longitudinal_enabled = (
-      enabled
-      and self.CP.openpilotLongitudinalControl
+      enabled and self.CP.openpilotLongitudinalControl
       and (long_active or CS.out.gasPressed)
     )
     command = self.longitudinal.update(
-      longitudinal_enabled,
-      CS,
-      self.frame,
-      actuators.accel,
-      pcm_cancel_cmd,
-      hud_control.leadVisible,
+      longitudinal_enabled, CS, self.frame, actuators.accel,
+      pcm_cancel_cmd, hud_control.leadVisible,
+      active=(long_active or CS.out.gasPressed), now_nanos=now_nanos,
     )
 
     if command is not None:
+      before_interlock = (
+        bool(command.enabled), bool(command.is_accel), bool(command.is_decel),
+        int(command.brake_state), float(command.pump), int(command.magnitude),
+        float(command.speed),
+      )
       command = self._apply_brake_propulsion_interlock(command, CS, self.frame)
-      can_sends.append(
-        dnga_create_accel_command(
-          self.packer,
-          CS.cruise_speed,
-          CS.out.cruiseState.available,
-          command.enabled,
-          command.lead,
-          command.speed,
-          command.is_accel,
-          command.is_decel,
-          CS.op_distance_val,
-        )
-      )
-      can_sends.append(
-        dnga_create_brake_command(
-          self.packer,
-          command.brake_state,
-          command.pump,
-          command.magnitude,
-          self.frame // CarControllerParams.ACC_STEP % 8,
-        )
-      )
-      can_sends.append(
-        dnga_create_hud(
-          self.packer,
-          CS.out.cruiseState.available and CS.lkas_latch,
-          enabled,
-          hud_control.leftLaneVisible,
-          hud_control.rightLaneVisible,
-          self.stockLdw,
-          CS.stock_fcw,
-          CS.stock_aeb,
-          CS.stock_adas_frontDepartureHUD,
-          CS.stock_lkc_off,
-          CS.stock_fcw_off,
-        )
-      )
 
-    self.last_steer = apply_steer
+      accel_can = dnga_create_accel_command(
+        self.packer, CS.cruise_speed, CS.out.cruiseState.available,
+        command.enabled, command.lead, command.speed,
+        command.is_accel, command.is_decel, CS.op_distance_val,
+      )
+      brake_can = dnga_create_brake_command(
+        self.packer, command.brake_state, command.pump, command.magnitude,
+        self.frame // CarControllerParams.ACC_STEP % 8,
+      )
+      hud_can = dnga_create_hud(
+        self.packer, CS.out.cruiseState.available and CS.lkas_latch, enabled,
+        hud_control.leftLaneVisible, hud_control.rightLaneVisible, self.stockLdw,
+        CS.stock_fcw, CS.stock_aeb, CS.stock_adas_frontDepartureHUD,
+        CS.stock_lkc_off, CS.stock_fcw_off,
+      )
+      can_sends.extend((accel_can, brake_can, hud_can))
 
+      # Current opendbc tuples are (address, data, bus), not DP 0.8.13's layout.
+      self._remember_sent_reference(command, CS, accel_can[1])
+
+      signature = (
+        getattr(self.longitudinal, "v62_phase", None), int(command.brake_state),
+        round(float(command.pump), 2), bool(command.is_accel), bool(command.is_decel),
+      )
+      log_due = self.frame % 20 == 0 or signature != self.v62_last_log_signature
+      self.v62_last_log_signature = signature
+      if log_due and cloudlog is not None:
+        try:
+          motion = getattr(self.longitudinal, "motion", None)
+          feedback = hybrid_feedback_snapshot(CS, self.frame)
+          brake_feedback = hybrid_brake_feedback_state(feedback)
+          rpm_age = self.frame - int(getattr(CS, "engine_rpm_rx_frame_037", -1000000))
+          gas_age = self.frame - int(getattr(CS, "gas_rx_frame_277", -1000000))
+          rpm = getattr(CS, "engine_rpm_raw_037", None) if 0 <= rpm_age <= 25 else None
+          diagnostic = compare_stock_release(
+            self.frame, getattr(CS, "v61_camera_brake", None),
+            getattr(CS, "v61_camera_acc", None), command, brake_feedback,
+            float(CS.out.vEgo), rpm,
+          )
+          diagnostic.update({
+            "diagnostic_schema": 7,
+            "candidate": "v11.0-sunnypilot",
+            "before_interlock": before_interlock,
+            "can_candidates_generated": bool(can_sends),
+            "can_candidate_count": len(can_sends),
+            "motion_reason": getattr(motion, "reason", None),
+            "motion_mps2": getattr(motion, "accel", None),
+            "plan_stamp": getattr(motion, "stamp", None),
+            "radar_stamp": getattr(motion, "radar_stamp", None),
+            "plan_model_stamp": getattr(motion, "model_stamp", None),
+            "radar_model_stamp": getattr(motion, "radar_model_stamp", None),
+            "plan_near_mps2": getattr(motion, "plan_accel", None),
+            "pid_p_i_feedforward": getattr(motion, "pid_terms", ()),
+            "observed_lead_index": getattr(motion, "lead_index", -1),
+            "matched_lead": bool(getattr(motion, "has_lead", False)),
+            "lead_distance_m": getattr(motion, "distance", None),
+            "lead_relative_mps": getattr(motion, "relative", None),
+            "set_speed_mps": float(CS.out.cruiseState.speed),
+            "encoded_target_kph": int.from_bytes(bytes(accel_can[1])[2:4], "big") / 100.0,
+            "restart_state": getattr(self.longitudinal, "restart_state", None),
+            "restart_independent_samples": getattr(self.longitudinal, "restart_count", 0),
+            "restart_limited": bool(getattr(self.longitudinal, "restart_limited", False)),
+            "entry_confirmations": getattr(self.longitudinal, "r2_normal_reentry_counter", 0),
+            "actuator_accel_request_mps2": float(actuators.accel),
+            "a_ego_mps2": float(CS.out.aEgo),
+            "r2_phase": getattr(self.longitudinal, "r2_authority", None),
+            "v62_phase": getattr(self.longitudinal, "v62_phase", None),
+            "v62_reference_reason": getattr(self.longitudinal, "v62_reference_reason", None),
+            "v62_target_horizon_s": V62_TARGET_HORIZON_S,
+            "v62_command_reference_mps": getattr(self.longitudinal, "v62_command_reference_mps", None),
+            "v62_release_reference_mps": getattr(self.longitudinal, "v62_release_reference_mps", None),
+            "v62_applied_gap_kph": getattr(self.longitudinal, "v62_applied_gap_kph", None),
+            "handoff_pending": bool(getattr(self.longitudinal, "handoff_pending", False)),
+            "v63_recovery_active": bool(getattr(self.longitudinal, "v63_recovery_active", False)),
+            "v63_recovery_complete": bool(getattr(self.longitudinal, "v63_recovery_complete", False)),
+            "v66_urgent_reason": getattr(self.longitudinal, "v66_urgent_reason", None),
+            "v66_fast_preview": bool(getattr(self.longitudinal, "v66_fast_preview", False)),
+            "hybrid_feedback": feedback,
+            "rpm_age_frames": rpm_age,
+            "gas_age_frames": gas_age,
+            "gas_fresh": 0 <= gas_age <= 25,
+            "driver_brake_pressed": bool(CS.out.brakePressed),
+            "driver_gas_pressed": bool(CS.out.gasPressed),
+            "candidate_0x273_hex": bytes(accel_can[1]).hex(),
+            "candidate_0x271_hex": bytes(brake_can[1]).hex(),
+          })
+          cloudlog.info("DNGA_V11_CANDIDATE %s",
+                        json.dumps(diagnostic, sort_keys=True, separators=(",", ":")))
+        except Exception as exc:
+          if not self.v62_log_error_reported:
+            self.v62_log_error_reported = True
+            try:
+              cloudlog.warning("DNGA_V11_DIAGNOSTIC_ERROR %r", exc)
+            except Exception:
+              pass
+
+    self.last_candidate = tuple(can_sends)
     new_actuators = actuators.as_builder()
-    new_actuators.torque = float(apply_steer / steer_max_interp)
-    new_actuators.torqueOutputCan = apply_steer
+    new_actuators.torque = float(self.last_steer / steer_max_interp) if lat_active else 0.0
+    new_actuators.torqueOutputCan = self.last_steer
+    new_actuators.accel = float(actuators.accel) if command is not None and command.enabled else 0.0
 
     self.frame += 1
     return new_actuators, can_sends
