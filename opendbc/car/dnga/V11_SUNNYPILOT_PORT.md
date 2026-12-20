@@ -15,4 +15,13 @@ Compatibility work:
 - V11 raw speed/brake/gas freshness checks and stock observer diagnostics remain;
 - current DNGA safety model, steering API, platform definitions and panda remain.
 
+## Following distance
+
+CarState emits gap button edges. Sunnypilot handles short and long presses and
+restores the saved personality. Each controller update reads `hudControl.leadDistanceBars`
+once. One, two and three bars select Aggressive, Standard and Relaxed respectively.
+Unset or unsupported values use Standard for that update. The same selection feeds
+the 0x273 display and the existing low-speed profile. The moving acceleration cap
+remains independent of the selection. The display updates only when a command is generated.
+
 Development port: validate on-device, bench, and controlled course before normal road use.

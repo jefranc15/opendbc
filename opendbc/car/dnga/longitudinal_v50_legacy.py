@@ -81,7 +81,7 @@ def normalize_plan_source(source):
 def distance_profile(distance_val):
   """Return planner-entry, normal brake cap, and lead accel cap.
 
-  CS.op_distance_val follows the local SetDistance enum:
+  The HUD personality maps to SetDistance as follows:
     0 = aggressive / 1 bar
     1 = normal / 2 bars
     2 = far / 3 bars
@@ -184,6 +184,7 @@ class SessionState:
   gas_override: bool
   feedback: dict
   feedback_clean: bool
+  set_distance: int
 
 
 @dataclass
@@ -393,7 +394,7 @@ class LongitudinalController:
       trusted_stopped_lead,
     )
 
-  def _update_session(self, enabled, CS, frame, pcm_cancel_cmd):
+  def _update_session(self, enabled, CS, frame, pcm_cancel_cmd, set_distance):
     # ACC session/HUD state is independent of 0x275-family feedback.
     # Driver gas suspends actuation but keeps the visible SET session alive.
     session_enabled = enabled and CS.out.cruiseState.enabled
@@ -407,7 +408,7 @@ class LongitudinalController:
     feedback_clean = feedback["fresh"] and feedback["consistent"]
     gas_override = session_enabled and CS.out.gasPressed
 
-    return SessionState(control_allowed, session_enabled, gas_override, feedback, feedback_clean)
+    return SessionState(control_allowed, session_enabled, gas_override, feedback, feedback_clean, set_distance)
 
 
   def _update_stop_hold(self, CS, frame, session, apply_accel, plan, lead_state):
@@ -509,8 +510,7 @@ class LongitudinalController:
     self.apply_brake = float(clip(rate_limited_brake, brake_floor, brake_cap))
 
   def _update_hydraulic(self, CS, frame, session, apply_accel, plan, lead_state):
-    distance_val = int(clip(getattr(CS, "op_distance_val", 1), 0, 2))
-    lead_entry_planner, lead_normal_cap, _ = distance_profile(distance_val)
+    lead_entry_planner, lead_normal_cap, _ = distance_profile(session.set_distance)
     lead_hydraulic_entry = lead_entry_planner
     lead_lookahead_active = (
       lead_state.relevant
@@ -1158,8 +1158,7 @@ class LongitudinalController:
     self._update_low_speed_arm(CS, frame, session, propulsion, brake)
     self._check_overshoot(CS, frame, session, propulsion, lead_state, brake)
     # Keep the most conservative prior moving lead cap, independent of bars.
-    propulsion.accel_cap = (distance_profile(2)[2] if moving_request else
-                            distance_profile(int(clip(getattr(CS, "op_distance_val", 1), 0, 2)))[2])
+    propulsion.accel_cap = distance_profile(2 if moving_request else session.set_distance)[2]
     previous_offset = self.speed_offset
     self._update_speed_offset(CS, frame, session, propulsion, plan, brake)
     if moving_request and self.restart_limited:

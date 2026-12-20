@@ -6,6 +6,7 @@ from numpy import clip, interp
 from opendbc.can import CANPacker
 from opendbc.car import Bus
 from opendbc.car.dnga.dngacan import (
+  SetDistance,
   create_can_steer_command,
   dnga_create_accel_command,
   dnga_create_brake_command,
@@ -232,10 +233,12 @@ class CarController(CarControllerBase):
       enabled and self.CP.openpilotLongitudinalControl
       and (long_active or CS.out.gasPressed)
     )
+    # Use the same personality snapshot for the cluster and low-speed policy.
+    set_distance = SetDistance.from_bars(hud_control.leadDistanceBars)
     command = self.longitudinal.update(
       longitudinal_enabled, CS, self.frame, actuators.accel,
       pcm_cancel_cmd, hud_control.leadVisible,
-      active=(long_active or CS.out.gasPressed), now_nanos=now_nanos,
+      active=(long_active or CS.out.gasPressed), now_nanos=now_nanos, set_distance=set_distance,
     )
 
     if command is not None:
@@ -249,7 +252,7 @@ class CarController(CarControllerBase):
       accel_can = dnga_create_accel_command(
         self.packer, CS.cruise_speed, CS.out.cruiseState.available,
         command.enabled, command.lead, command.speed,
-        command.is_accel, command.is_decel, CS.op_distance_val,
+        command.is_accel, command.is_decel, set_distance,
       )
       brake_can = dnga_create_brake_command(
         self.packer, command.brake_state, command.pump, command.magnitude,

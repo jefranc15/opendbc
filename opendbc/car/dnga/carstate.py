@@ -92,9 +92,6 @@ class CarState(CarStateBase):
     self.minus_did_hold_step = False
 
     self.prev_distance_btn = False
-    # Local enum retained from the DragonPilot controller:
-    # 0 = 1 bar/aggressive, 1 = 2 bars/normal, 2 = 3 bars/far.
-    self.op_distance_val = 1
 
     self.stock_lkc_off = True
     self.stock_fcw_off = True
@@ -296,14 +293,11 @@ class CarState(CarStateBase):
         self.is_cruise_latch = False
     self.prev_acc_main_button = self.acc_main_button
 
+    # sunnypilot owns the personality, including long-press handling.
     distance_btn = bool(cp.vl["BUTTONS"]["DISTANCE_BTN"])
     ret.buttonEvents = create_button_events(
       int(distance_btn), int(self.prev_distance_btn), {1: ButtonType.gapAdjustCruise}
     )
-    if distance_btn and not self.prev_distance_btn:
-      self.op_distance_val -= 1
-      if self.op_distance_val < 0:
-        self.op_distance_val = 2
     self.prev_distance_btn = distance_btn
 
     minus_button = bool(cp.vl["PCM_BUTTONS"]["SET_MINUS"])

@@ -6,6 +6,11 @@ class SetDistance:
   normal = 1
   far = 2
 
+  @staticmethod
+  def from_bars(bars: int) -> int:
+    # HUD bars are one-based. An unset (zero) or unsupported value uses Standard.
+    return bars - 1 if bars in (1, 2, 3) else SetDistance.normal
+
 
 def compute_set_distance(state):
   if state == SetDistance.aggressive:
