@@ -1,9 +1,4 @@
-"""DNGA V11 motion resolver for current sunnypilot.
-
-This adapter keeps V11 policy inside the vehicle port. It consumes current
-sunnypilot planner/radar/model messages and translates longitudinalPlanSP
-smart-cruise sources into V11 source names. It never transmits CAN.
-"""
+"""Resolve one atomic DNGA plan attached to the current carControl request."""
 from dataclasses import dataclass
 from math import isfinite
 import time
@@ -34,6 +29,8 @@ class Motion:
   pid_terms: tuple
   lead_index: int
   speed_source: str = "cruise"
+  planner_source: str = "cruise"
+  inhibit_drive: bool = False
 
 
 def select_source(mpc_source, speed_source):
@@ -45,69 +42,38 @@ def select_source(mpc_source, speed_source):
   return {"cruise": "cruise", "sccvision": "turn", "sccmap": "limit", "speedlimitassist": "limit"}.get(speed_source)
 
 
-def _source_name(value):
-  try:
-    value = str(value).strip().lower()
-  except Exception:
-    return ""
-  return value.rsplit(".", 1)[-1]
-
-
 class MotionResolver:
   def __init__(self):
-    try:
-      from cereal import messaging
-      self.sm = messaging.SubMaster([
-        "longitudinalPlan", "longitudinalPlanSP", "radarState", "modelV2", "controlsState",
-      ])
-    except Exception:
-      self.sm = None
+    self.last_control_stamp = 0
 
-  def resolve(self, car, requested, now_ns=0):
-    if self.sm is None:
+  def resolve(self, car, requested, now_ns=0, plan=None):
+    if plan is None:
       return None
     try:
-      self.sm.update(0)
-      sm = self.sm
-      core = ["longitudinalPlan", "radarState", "modelV2"]
-      if not sm.all_checks(service_list=core):
-        return None
-
       now_ns = int(now_ns or time.monotonic_ns())
-      plan, radar = sm["longitudinalPlan"], sm["radarState"]
-      stamp = int(sm.logMonoTime["longitudinalPlan"])
-      radar_stamp = int(sm.logMonoTime["radarState"])
-      model_stamp = int(sm.logMonoTime["modelV2"])
-      if any(t <= 0 or not 0 <= now_ns - t <= 100_000_000 for t in (stamp, radar_stamp, model_stamp)):
+      ctx = plan.context
+      control_stamp, stamp = int(plan.controlMonoTime), int(plan.planMonoTime)
+      radar_stamp, radar_model_stamp = int(ctx.radarMonoTime), int(ctx.radarModelMonoTime)
+      model_stamp = int(plan.modelMonoTime)
+      if not (0 < radar_model_stamp <= radar_stamp <= stamp <= control_stamp <= now_ns
+              and 0 < model_stamp <= stamp and control_stamp >= self.last_control_stamp):
         return None
-      if abs(stamp - radar_stamp) > 100_000_000:
+      if (now_ns - control_stamp > 50_000_000 or now_ns - radar_stamp > 100_000_000
+          or now_ns - model_stamp > 100_000_000 or now_ns - radar_model_stamp > 150_000_000
+          or abs(model_stamp - radar_model_stamp) > 100_000_000 or plan.requested != requested):
         return None
-      if not 0 < int(plan.modelMonoTime) <= stamp or now_ns - int(plan.modelMonoTime) > 150_000_000:
-        return None
-      if not 0 < int(radar.mdMonoTime) <= radar_stamp or now_ns - int(radar.mdMonoTime) > 150_000_000:
-        return None
-      if abs(int(plan.modelMonoTime) - int(radar.mdMonoTime)) > 100_000_000:
-        return None
+      self.last_control_stamp = control_stamp
 
-      mpc_source = _source_name(plan.longitudinalPlanSource)
-      sp_source = "cruise"
-      turn = 0.0
-
-      # New sunnypilot moved vision/map/SLA selection into longitudinalPlanSP.
-      sp_stamp = int(sm.logMonoTime.get("longitudinalPlanSP", 0))
-      sp_ok = (
-        bool(sm.seen.get("longitudinalPlanSP", False))
-        and bool(sm.valid.get("longitudinalPlanSP", False))
-        and sp_stamp > 0 and 0 <= now_ns - sp_stamp <= 150_000_000
-      )
-      if sp_ok:
-        sp = sm["longitudinalPlanSP"]
-        sp_source = _source_name(sp.longitudinalPlanSource)
-        if sp_source == "sccvision":
-          turn = float(sp.smartCruiseControl.vision.vTarget)
-
+      mpc_source, sp_source = str(ctx.mpcSource), str(ctx.speedSource).lower()
+      planner_source = str(plan.source)
+      if (planner_source not in (mpc_source, "e2e")
+          or sp_source not in ("cruise", "sccvision", "sccmap", "speedlimitassist")):
+        return None
       source = select_source(mpc_source, sp_source)
       if source is None:
+        return None
+      turn = float(ctx.turnSpeed)
+      if turn < 0 or not isfinite(plan.aTarget):
         return None
 
       speeds, accels = tuple(plan.speeds), tuple(plan.accels)
@@ -123,34 +89,21 @@ class MotionResolver:
       speeds = tuple(max(0.0, float(x)) for x in speeds)
       accels = tuple(float(x) for x in accels)
 
-      lead = radar.leadTwo if source == "lead1" else radar.leadOne
-      present = bool(lead.status)
-      if source in ("lead0", "lead1") and not present:
+      present = bool(ctx.leadValid)
+      if mpc_source in ("lead0", "lead1") and not present:
         return None
-      if present and not (isfinite(lead.dRel) and lead.dRel > 0 and isfinite(lead.vRel)):
+      distance, relative = (float(ctx.dRel), float(ctx.vRel)) if present else (0.0, 0.0)
+      if present and not (isfinite(distance) and distance > 0 and isfinite(relative)):
         return None
-      distance, relative = (float(lead.dRel), float(lead.vRel)) if present else (0.0, 0.0)
-      matched = present and (bool(plan.hasLead) or source in ("lead0", "lead1"))
-
-      # Current controlsState exposes the exact LongControl P/I/feedforward
-      # components. Admit them only when they refer to this plan and reproduce
-      # this same actuator request; otherwise V11's extra feedforward path stays off.
-      pid_terms = ()
-      force_slow = False
-      controls_stamp = int(sm.logMonoTime.get("controlsState", 0))
-      controls_ok = (
-        bool(sm.seen.get("controlsState", False))
-        and bool(sm.valid.get("controlsState", False))
-        and controls_stamp > 0 and 0 <= now_ns - controls_stamp <= 50_000_000
-      )
-      if controls_ok:
-        controls = sm["controlsState"]
-        force_slow = bool(controls.forceDecel)
-        terms = (float(controls.upAccelCmd), float(controls.uiAccelCmd), float(controls.ufAccelCmd))
-        if (all(map(isfinite, terms))
-            and int(controls.longitudinalPlanMonoTime) == stamp
-            and abs(sum(terms) - float(requested)) <= 1e-4):
-          pid_terms = terms
+      matched = present
+      force_slow = bool(plan.forceDecel)
+      terms = tuple(plan.pidTerms)
+      pid_terms = terms if (len(terms) == 3 and all(map(isfinite, terms))
+                            and abs(sum(terms) - float(requested)) <= 1e-4) else ()
+      # A blended restriction can veto drive, never authorize new model-only
+      # hydraulic entry. The 17-point trajectory still comes from MPC.
+      inhibit_drive = bool(force_slow or plan.shouldStop or not plan.allowThrottle
+                           or (planner_source == "e2e" and plan.aTarget <= 0.0))
 
       closing = max(0.0, -relative)
       ttc = distance / closing if closing > 0.1 else 999.0
@@ -218,14 +171,13 @@ class MotionResolver:
       elif anticipated:
         accel, reason = -min(-feedforward, preview), "planned_approach"
       elif (requested > 0.0 and near >= P.ACCEL_ENTRY and v < target
-            and not falling and not force_slow and not (plan.hasLead and not present)
-            and not (source in ("lead0", "lead1") and not matched)):
+            and not falling and not inhibit_drive):
         accel, reason = float(requested), "tracking_drive"
 
       continuation = brake if context and brake >= P.PLANNER_RELEASE else 0.0
       return Motion(stamp, radar_stamp, source, speeds, accels, turn, bool(matched), distance,
                     relative, float(requested), float(accel), cause, bool(fast), reason,
-                    continuation, int(plan.modelMonoTime), int(radar.mdMonoTime), float(near),
-                    tuple(pid_terms), (1 if source == "lead1" else 0) if present else -1, sp_source)
+                    continuation, model_stamp, radar_model_stamp, float(near),
+                    tuple(pid_terms), (1 if source == "lead1" else 0) if present else -1, sp_source, planner_source, inhibit_drive)
     except (ArithmeticError, AttributeError, IndexError, KeyError, TypeError, ValueError):
       return None

@@ -1,19 +1,33 @@
 # DNGA V11 sunnypilot G8 port
 
-Source policy: `jefranc15/dragonpilot:v11.0`.
+This port uses the vehicle policy from `jefranc15/dragonpilot:v11.0`.
+Use the matching G8 branch and pinned opendbc together. Rebuild cereal and
+dependent binaries after updating the schemas. Old carControl recordings
+lack the DNGA context. They must go through the updated planner and controls
+before replay can exercise longitudinal output.
 
-This branch ports the DNGA vehicle policy to the current sunnypilot/opendbc
-layout. Panda and its safety firmware are intentionally not changed.
+## CAN observations and output
 
-Compatibility work:
-- current opendbc CarController/CarState structs and CAN tuple ordering;
-- V11 motion evidence reconstructed inside the DNGA port from current
-  longitudinalPlan, longitudinalPlanSP, radarState, modelV2 and controlsState;
-- sunnypilot `sccVision` maps to V11 turn context, while map/SLA maps to limit;
-- PID terms are admitted only when they reference the same plan and p+i+f
-  reproduces the exact actuator request;
-- V11 raw speed/brake/gas freshness checks and stock observer diagnostics remain;
-- current DNGA safety model, steering API, platform definitions and panda remain.
+The most recent CAN reception frame and each packet's logMonoTime determine
+feedback age. The controller still schedules steering every second update
+and ACC every fifth update. Torque history advances on steering slots only.
+CarOutput holds the last packed steering value in openpilot's sign convention.
+DNGA encodes the opposite sign in STEER_CMD. The output speed reflects the
+packed target. Acceleration is an estimate from the encoded brake index or
+the permitted drive request. These fields cannot establish transmission,
+ECU acceptance or measured acceleration.
+
+## Planning and Experimental Mode
+
+The planner saves its MPC obstacle and associated radar observation before
+blending. Smart Cruise supplies an independent speed restriction. Controls
+attaches that context, the plan and PID terms to the matching carControl.
+The controller rejects absent, stale, malformed and mismatched snapshots.
+
+When Experimental Mode selects E2E, the MPC trajectory and existing DNGA
+braking policy still govern hydraulic entry. A stop or throttle veto blocks
+positive drive. A model-only stop request cannot initiate braking on its own.
+Do not rely on this revision for autonomous stops at traffic lights.
 
 ## Following distance
 
@@ -24,4 +38,8 @@ Unset or unsupported values use Standard for that update. The same selection fee
 the 0x273 display and the existing low-speed profile. The moving acceleration cap
 remains independent of the selection. The display updates only when a command is generated.
 
-Development port: validate on-device, bench, and controlled course before normal road use.
+## Validation status
+
+This is a development branch with actual CAN output paths. The Panda revision
+and safety hooks are unchanged. Hardware validation and the existing lateral
+jerk and safety coverage failures remain open.

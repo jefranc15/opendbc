@@ -406,10 +406,10 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
 
     return command
 
-  def update(self, enabled, CS, frame, accel, pcm_cancel_cmd, lead, active=False, motion=None, now_nanos=0, *, set_distance: int):
+  def update(self, enabled, CS, frame, accel, pcm_cancel_cmd, lead, active=False, motion=None, now_nanos=0, *, set_distance: int, snapshot=None):
     """Evaluate one fresh controls snapshot; never reuse a prior motion request."""
     if motion is None:
-      motion = self.motion_resolver.resolve(CS.out, accel, now_nanos)
+      motion = self.motion_resolver.resolve(CS.out, accel, now_nanos, snapshot)
     out = CS.out
     permitted = (enabled and active and out.canValid and out.cruiseState.enabled
                  and not (pcm_cancel_cmd or out.brakePressed)
@@ -452,6 +452,10 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
     self.lead0_vrel = self.lead1_vrel = motion.relative
     apply_accel = clip(accel, -3.0, 1.5)
     plan = self._get_plan(frame, apply_accel)
+    if motion.inhibit_drive:
+      # Suppress the inherited low-speed drive and HOLD resume paths too.
+      apply_accel = min(0., apply_accel)
+      plan = replace(plan, accel=min(0., plan.accel))
     lead_state = self._update_lead(CS, frame, motion.has_lead, plan)
     session = self._update_session(enabled, CS, frame, pcm_cancel_cmd, set_distance)
     brake = self._update_hydraulic(CS, frame, session, apply_accel, plan, lead_state)

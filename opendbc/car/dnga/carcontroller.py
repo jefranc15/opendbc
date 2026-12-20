@@ -253,6 +253,7 @@ class CarController(CarControllerBase):
       longitudinal_enabled, CS, self.frame, actuators.accel,
       pcm_cancel_cmd, hud_control.leadVisible,
       active=(long_active or CS.out.gasPressed), now_nanos=now_nanos, set_distance=set_distance,
+      snapshot=CC.dngaPlan,
     )
 
     if command is not None:
@@ -262,6 +263,12 @@ class CarController(CarControllerBase):
         float(command.speed),
       )
       command = self._apply_brake_propulsion_interlock(command, CS, self.frame)
+
+      if (self.longitudinal.motion.inhibit_drive and command.brake_state == BrakeState.READY
+          and command.is_accel):
+        command.is_accel = False
+        command.speed = min(command.speed, float(CS.out.vEgo))
+        self.longitudinal.speed_offset = min(0., self.longitudinal.speed_offset)
 
       accel_can = dnga_create_accel_command(
         self.packer, CS.cruise_speed, CS.out.cruiseState.available,
@@ -304,7 +311,9 @@ class CarController(CarControllerBase):
             float(CS.out.vEgo), rpm, clock=clock,
           )
           diagnostic.update({
-            "diagnostic_schema": 7,
+            "diagnostic_schema": 8,
+            "planner_source": getattr(motion, "planner_source", None),
+            "drive_inhibited": getattr(motion, "inhibit_drive", False),
             "candidate": "v11.0-sunnypilot",
             "before_interlock": before_interlock,
             "can_candidates_generated": bool(can_sends),
