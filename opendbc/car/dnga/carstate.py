@@ -8,6 +8,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.dnga.dnga_hybrid_feedback import (
   apply_hybrid_feedback_frame, initialize_hybrid_feedback_state, toyota_checksum_valid,
 )
+from opendbc.car.dnga.rx_clock import RxClock
 from opendbc.car.dnga.values import DBC, HUD_MULTIPLIER
 from opendbc.car.interfaces import CarStateBase
 
@@ -134,10 +135,12 @@ class CarState(CarStateBase):
     self.speed_rx_frame = -1000000
     self.brake_rx_frame = -1000000
 
+    self.rx_clock = RxClock()
     initialize_hybrid_feedback_state(self)
 
   def update_raw_can(self, can_packets, frame):
     """Observe checksum-valid primary frames, HEV feedback and stock camera requests."""
+    self.rx_clock.observe(frame, can_packets)
     for _, frames in can_packets:
       for msg in frames:
         address, dat, src = msg

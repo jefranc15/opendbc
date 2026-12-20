@@ -21,6 +21,7 @@ from opendbc.car.dnga.longitudinal import (
   V63_RECOVERY_STEP_KPH,
   V62_TARGET_HORIZON_S,
 )
+from opendbc.car.dnga.rx_clock import rx_age
 from opendbc.car.dnga.stock_release_observer import compare as compare_stock_release
 from opendbc.car.dnga.values import BrakeState, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
@@ -199,6 +200,10 @@ class CarController(CarControllerBase):
 
   def update(self, CC, CC_SP, CS, now_nanos):
     del CC_SP
+    clock = getattr(CS, "rx_clock", None)
+    if clock is not None:
+      # Replay supplies the first event time in a potentially multi-event batch.
+      clock.now_ns = max(clock.latest_ns, now_nanos)
 
     enabled = bool(CC.enabled)
     lat_active = bool(CC.latActive)
@@ -280,13 +285,13 @@ class CarController(CarControllerBase):
           motion = getattr(self.longitudinal, "motion", None)
           feedback = hybrid_feedback_snapshot(CS, self.frame)
           brake_feedback = hybrid_brake_feedback_state(feedback)
-          rpm_age = self.frame - int(getattr(CS, "engine_rpm_rx_frame_037", -1000000))
-          gas_age = self.frame - int(getattr(CS, "gas_rx_frame_277", -1000000))
+          rpm_age = rx_age(CS, 0x037, getattr(CS, "engine_rpm_rx_frame_037", -1000000), self.frame)
+          gas_age = rx_age(CS, 0x277, getattr(CS, "gas_rx_frame_277", -1000000), self.frame)
           rpm = getattr(CS, "engine_rpm_raw_037", None) if 0 <= rpm_age <= 25 else None
           diagnostic = compare_stock_release(
-            self.frame, getattr(CS, "v61_camera_brake", None),
+            clock.frame if clock is not None else self.frame, getattr(CS, "v61_camera_brake", None),
             getattr(CS, "v61_camera_acc", None), command, brake_feedback,
-            float(CS.out.vEgo), rpm,
+            float(CS.out.vEgo), rpm, clock=clock,
           )
           diagnostic.update({
             "diagnostic_schema": 7,

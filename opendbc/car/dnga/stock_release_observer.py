@@ -2,18 +2,19 @@
 from math import isfinite
 
 
-def recent(sample, frame, max_age=15):
+def recent(sample, frame, max_age=15, *, clock=None, address=None):
   if sample is None:
     return None
   received, decoded = sample
-  if decoded is None or not 0 <= frame - received <= max_age:
+  age = clock.age(address, received) if clock is not None else frame - received
+  if decoded is None or not 0 <= age <= max_age:
     return None
   return decoded
 
 
-def compare(frame, camera_brake, camera_acc, command, feedback, v_ego, rpm):
-  brake = recent(camera_brake, frame)
-  acc = recent(camera_acc, frame)
+def compare(frame, camera_brake, camera_acc, command, feedback, v_ego, rpm, *, clock=None):
+  brake = recent(camera_brake, frame, clock=clock, address=0x271)
+  acc = recent(camera_acc, frame, clock=clock, address=0x273)
   op = (bool(command.enabled), bool(command.is_accel), bool(command.is_decel),
         int(command.brake_state), float(command.pump), int(command.magnitude),
         float(command.speed))

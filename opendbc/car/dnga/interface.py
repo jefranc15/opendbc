@@ -64,12 +64,9 @@ class CarInterface(CarInterfaceBase):
     self.CS.update_raw_can(can_packets, self.frame)
     ret, ret_sp = super().update(can_packets)
 
-    stamps = [
-      getattr(self.CS, "speed_rx_frame", -1000000),
-      getattr(self.CS, "brake_rx_frame", -1000000),
-      getattr(self.CS, "gas_rx_frame_277", -1000000),
-    ]
-    ret.canValid = bool(ret.canValid and all(0 <= self.frame - stamp <= 10 for stamp in stamps))
+    stamps = ((0x1A0, self.CS.speed_rx_frame), (0x0A1, self.CS.brake_rx_frame),
+              (0x277, self.CS.gas_rx_frame_277))
+    ret.canValid = bool(ret.canValid and all(self.CS.rx_clock.age(addr, stamp) <= 10 for addr, stamp in stamps))
     self.CS.out = ret
     self.frame += 1
     return ret, ret_sp

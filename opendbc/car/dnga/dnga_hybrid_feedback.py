@@ -9,6 +9,8 @@ veto during brake-to-propulsion handoff. They never size hydraulic braking or
 shape the 0x273 target.
 """
 
+from opendbc.car.dnga.rx_clock import rx_age
+
 HYBRID_FEEDBACK_MAX_AGE_FRAMES = 25  # 0.25 s at the 100 Hz car loop
 HYBRID_TORQUE_RELEASE_MIN_RAW = -100  # legacy telemetry range
 HYBRID_TORQUE_RELEASE_MIN_11BIT = -8
@@ -112,7 +114,7 @@ def hybrid_feedback_snapshot(car_state, frame):
   fresh = True
   for suffix in ("275", "2c9", "12a", "125", "08c"):
     rx_frame = int(getattr(car_state, "hybrid_feedback_rx_frame_{}".format(suffix), -1000000))
-    age = frame - rx_frame
+    age = rx_age(car_state, int(suffix, 16), rx_frame, frame)
     ages[suffix] = age
     fresh = fresh and 0 <= age <= HYBRID_FEEDBACK_MAX_AGE_FRAMES
 
