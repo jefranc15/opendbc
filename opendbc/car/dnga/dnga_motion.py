@@ -33,6 +33,16 @@ class Motion:
   plan_accel: float
   pid_terms: tuple
   lead_index: int
+  speed_source: str = "cruise"
+
+
+def select_source(mpc_source, speed_source):
+  """Only cruise may be refined by SP. A speed restriction never selects a lead."""
+  if mpc_source in ("lead0", "lead1"):
+    return mpc_source
+  if mpc_source != "cruise":
+    return None
+  return {"cruise": "cruise", "sccvision": "turn", "sccmap": "limit", "speedlimitassist": "limit"}.get(speed_source)
 
 
 def _source_name(value):
@@ -79,7 +89,8 @@ class MotionResolver:
       if abs(int(plan.modelMonoTime) - int(radar.mdMonoTime)) > 100_000_000:
         return None
 
-      source = _source_name(plan.longitudinalPlanSource)
+      mpc_source = _source_name(plan.longitudinalPlanSource)
+      sp_source = "cruise"
       turn = 0.0
 
       # New sunnypilot moved vision/map/SLA selection into longitudinalPlanSP.
@@ -93,12 +104,10 @@ class MotionResolver:
         sp = sm["longitudinalPlanSP"]
         sp_source = _source_name(sp.longitudinalPlanSource)
         if sp_source == "sccvision":
-          source = "turn"
           turn = float(sp.smartCruiseControl.vision.vTarget)
-        elif sp_source in ("sccmap", "speedlimitassist"):
-          source = "limit"
 
-      if source not in ("cruise", "turn", "turnlimit", "limit", "lead0", "lead1"):
+      source = select_source(mpc_source, sp_source)
+      if source is None:
         return None
 
       speeds, accels = tuple(plan.speeds), tuple(plan.accels)
@@ -116,6 +125,8 @@ class MotionResolver:
 
       lead = radar.leadTwo if source == "lead1" else radar.leadOne
       present = bool(lead.status)
+      if source in ("lead0", "lead1") and not present:
+        return None
       if present and not (isfinite(lead.dRel) and lead.dRel > 0 and isfinite(lead.vRel)):
         return None
       distance, relative = (float(lead.dRel), float(lead.vRel)) if present else (0.0, 0.0)
@@ -215,6 +226,6 @@ class MotionResolver:
       return Motion(stamp, radar_stamp, source, speeds, accels, turn, bool(matched), distance,
                     relative, float(requested), float(accel), cause, bool(fast), reason,
                     continuation, int(plan.modelMonoTime), int(radar.mdMonoTime), float(near),
-                    tuple(pid_terms), (1 if source == "lead1" else 0) if present else -1)
+                    tuple(pid_terms), (1 if source == "lead1" else 0) if present else -1, sp_source)
     except (ArithmeticError, AttributeError, IndexError, KeyError, TypeError, ValueError):
       return None

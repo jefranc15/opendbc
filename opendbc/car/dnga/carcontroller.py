@@ -309,6 +309,8 @@ class CarController(CarControllerBase):
             "before_interlock": before_interlock,
             "can_candidates_generated": bool(can_sends),
             "can_candidate_count": len(can_sends),
+            "motion_source": getattr(motion, "source", None),
+            "speed_source": getattr(motion, "speed_source", None),
             "motion_reason": getattr(motion, "reason", None),
             "motion_mps2": getattr(motion, "accel", None),
             "plan_stamp": getattr(motion, "stamp", None),
