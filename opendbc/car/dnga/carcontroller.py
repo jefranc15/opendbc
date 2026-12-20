@@ -60,6 +60,9 @@ class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP, CP_SP):
     super().__init__(dbc_names, CP, CP_SP)
     self.last_steer = 0
+    self.last_normalized_torque = 0.0
+    self.reported_accel = 0.0
+    self.reported_speed = 0.0
     self.steer_rate_limited = False
     self.params = CarControllerParams(CP)
     self.packer = CANPacker(dbc_names[Bus.pt])
@@ -198,6 +201,18 @@ class CarController(CarControllerBase):
       command.speed = max(floor, min(command.speed, previous + V63_RECOVERY_STEP_KPH / 3.6))
     return command
 
+  def _record_longitudinal_output(self, command, accel_data, brake_data, v_ego):
+    # DNGA encodes a speed target and a brake index, not a measured acceleration.
+    # Report the selected propulsion request only when the final candidate allows it.
+    self.reported_speed = int.from_bytes(accel_data[2:4], "big") / 360.0 if command.enabled else 0.0
+    self.reported_accel = 0.0
+    if not command.enabled:
+      return
+    if brake_data[1] in (BrakeState.BRAKING, BrakeState.CREEPING, BrakeState.HOLD):
+      self.reported_accel = min(0.0, (brake_data[5] - 200) / 100.0)
+    elif command.is_accel and self.reported_speed > v_ego and self.longitudinal.motion is not None:
+      self.reported_accel = max(0.0, min(self.longitudinal.motion.requested, self.longitudinal.motion.accel))
+
   def update(self, CC, CC_SP, CS, now_nanos):
     del CC_SP
     clock = getattr(CS, "rx_clock", None)
@@ -213,26 +228,20 @@ class CarController(CarControllerBase):
     hud_control = CC.hudControl
     can_sends = []
 
-    steer_max_interp = interp(CS.out.vEgo, self.params.STEER_BP, self.params.STEER_LIM_TORQ)
-    steer_max_interp = max(1.0, steer_max_interp)
-    new_steer = int(round(actuators.torque * steer_max_interp))
-    blinker_on = CS.out.leftBlinker != CS.out.rightBlinker
-    apply_steer = apply_dnga_steer_torque_limits(
-      new_steer, self.last_steer, CS.out.steeringTorqueEps, blinker_on, self.params
-    )
-    if not lat_active and not self.stockLdw:
-      apply_steer = 0
-
-    self.steer_rate_limited = new_steer != apply_steer and apply_steer != 0
-    self.steer_rate_limited &= not CS.out.steeringPressed
-
+    # Advance both the limiter and its history only on actual steering slots.
     if self.frame % CarControllerParams.STEER_STEP == 0:
-      steer_req = (lat_active or self.stockLdw) and CS.lkas_latch
+      limit = max(1.0, float(interp(CS.out.vEgo, self.params.STEER_BP, self.params.STEER_LIM_TORQ)))
+      requested = int(round(actuators.torque * limit))
+      steer_req = (lat_active or self.stockLdw) and CS.lkas_latch and CS.out.canValid
+      torque = apply_dnga_steer_torque_limits(
+        requested, self.last_steer, CS.out.steeringTorqueEps, CS.out.leftBlinker != CS.out.rightBlinker, self.params
+      ) if steer_req else 0
       can_sends.append(create_can_steer_command(
-        self.packer, apply_steer, steer_req,
-        self.frame // CarControllerParams.STEER_STEP % 16,
+        self.packer, torque, steer_req, self.frame // CarControllerParams.STEER_STEP % 16,
       ))
-      self.last_steer = apply_steer if steer_req else 0
+      self.last_steer = torque
+      self.last_normalized_torque = torque / limit
+      self.steer_rate_limited = bool(steer_req and requested != torque and not CS.out.steeringPressed)
 
     longitudinal_enabled = (
       enabled and self.CP.openpilotLongitudinalControl
@@ -273,6 +282,7 @@ class CarController(CarControllerBase):
 
       # Current opendbc tuples are (address, data, bus), not DP 0.8.13's layout.
       self._remember_sent_reference(command, CS, accel_can[1])
+      self._record_longitudinal_output(command, accel_can[1], brake_can[1], CS.out.vEgo)
 
       signature = (
         getattr(self.longitudinal, "v62_phase", None), int(command.brake_state),
@@ -350,13 +360,18 @@ class CarController(CarControllerBase):
             except Exception:
               pass
 
-    self.last_candidate = tuple(can_sends)
-    self.last_steer = apply_steer
+    elif (not longitudinal_enabled or not long_active or not self.longitudinal.prev_enabled
+          or pcm_cancel_cmd or CS.out.gasPressed or CS.out.brakePressed or not CS.out.canValid
+          or self.frame % CarControllerParams.ACC_STEP == 0):
+      self.reported_speed = self.reported_accel = 0.0
 
+    self.last_candidate = tuple(can_sends)
     new_actuators = actuators.as_builder()
-    new_actuators.torque = float(apply_steer / steer_max_interp)
-    new_actuators.torqueOutputCan = apply_steer
-    new_actuators.accel = float(actuators.accel) if command is not None and command.enabled else 0.0
+    # Preserve openpilot's torque convention. The DNGA wire field has opposite sign.
+    new_actuators.torque = self.last_normalized_torque
+    new_actuators.torqueOutputCan = self.last_steer
+    new_actuators.accel = self.reported_accel
+    new_actuators.speed = self.reported_speed
 
     self.frame += 1
     return new_actuators, can_sends
