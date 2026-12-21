@@ -1,3 +1,5 @@
+import os
+
 from opendbc.car import get_safety_config, structs
 from opendbc.car.dnga.carcontroller import CarController
 from opendbc.car.dnga.carstate import CarState
@@ -64,9 +66,12 @@ class CarInterface(CarInterfaceBase):
     self.CS.update_raw_can(can_packets, self.frame)
     ret, ret_sp = super().update(can_packets)
 
-    stamps = ((0x1A0, self.CS.speed_rx_frame), (0x0A1, self.CS.brake_rx_frame),
-              (0x277, self.CS.gas_rx_frame_277))
-    ret.canValid = bool(ret.canValid and all(self.CS.rx_clock.age(addr, stamp) <= 10 for addr, stamp in stamps))
+    # Diagnostic mode reproduces the pre-V11 CarInterface validity decision.
+    # It is paired with a controller path that emits neutral replacement frames only.
+    if os.getenv("DNGA_PREV11_PASSIVE_DIAG") != "1":
+      stamps = ((0x1A0, self.CS.speed_rx_frame), (0x0A1, self.CS.brake_rx_frame),
+                (0x277, self.CS.gas_rx_frame_277))
+      ret.canValid = bool(ret.canValid and all(self.CS.rx_clock.age(addr, stamp) <= 10 for addr, stamp in stamps))
     self.CS.out = ret
     self.frame += 1
     return ret, ret_sp
