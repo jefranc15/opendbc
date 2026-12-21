@@ -83,16 +83,18 @@ class TestOutputs(unittest.TestCase):
       self.assertEqual(out.speed, 0.)
     self.assertEqual(counts, {0x273: 3, 0x271: 3, 0x274: 3})
 
-  def test_fallback_does_not_update_reference_memory(self):
+  def test_fallback_breaks_sent_reference_continuity(self):
     self.cc.longActive = True
     self.cs.out.cruiseState.enabled = True
     self.controller.longitudinal.boundary_target = 9.5
     self.controller.longitudinal.v66_last_sent_reference_mps = 9.5
     self.controller.longitudinal.v66_last_sent_was_braking = True
+    recovery = self.controller.longitudinal.v63_recovery_reference_mps
     self.update()
-    self.assertEqual(self.controller.longitudinal.boundary_target, 9.5)
-    self.assertEqual(self.controller.longitudinal.v66_last_sent_reference_mps, 9.5)
-    self.assertTrue(self.controller.longitudinal.v66_last_sent_was_braking)
+    self.assertIsNone(self.controller.longitudinal.boundary_target)
+    self.assertIsNone(self.controller.longitudinal.v66_last_sent_reference_mps)
+    self.assertFalse(self.controller.longitudinal.v66_last_sent_was_braking)
+    self.assertEqual(self.controller.longitudinal.v63_recovery_reference_mps, recovery)
 
   def test_final_output(self):
     self.controller.longitudinal.motion = SimpleNamespace(requested=0.4, accel=0.25)
