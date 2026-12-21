@@ -396,6 +396,12 @@ class CarController(CarControllerBase):
       # A fallback is continuity framing only. Never feed it into the braking
       # target/recovery history or report it as an applied actuator request.
       if neutral_fallback:
+        # Break target continuity without disturbing the separate bounded
+        # recovery observation. A rejected command must never become the
+        # reference for the next accepted braking/propulsion cycle.
+        self.longitudinal.boundary_target = None
+        self.longitudinal.v66_last_sent_reference_mps = None
+        self.longitudinal.v66_last_sent_was_braking = False
         self.reported_speed = 0.0
         self.reported_accel = 0.0
       else:
