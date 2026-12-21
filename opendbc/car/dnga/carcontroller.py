@@ -1,4 +1,5 @@
 import json
+import os
 from math import isfinite
 
 from numpy import clip, interp
@@ -71,6 +72,70 @@ class CarController(CarControllerBase):
     self.v62_last_log_signature = None
     self.v62_log_error_reported = False
     self.last_candidate = ()
+
+  def _update_pre_v11_passive_diag(self, actuators, CS, hud_control):
+    """Emit only non-actuating DNGA replacement frames for real-car diagnosis.
+
+    This path deliberately bypasses V11 longitudinal planning and steering
+    requests. It exists only to keep the four camera replacement IDs alive
+    while comparing pre-V11 CAN-validity behavior. Panda safety remains the
+    normal DNGA whitelist; every actuator field generated here is neutral.
+    """
+    can_sends = []
+
+    if self.frame % CarControllerParams.STEER_STEP == 0:
+      can_sends.append(create_can_steer_command(
+        self.packer, 0, False, self.frame // CarControllerParams.STEER_STEP % 16,
+      ))
+
+    if self.frame % CarControllerParams.ACC_STEP == 0:
+      can_sends.append(dnga_create_accel_command(
+        self.packer,
+        CS.cruise_speed,
+        CS.out.cruiseState.available,
+        False,
+        False,
+        0.0,
+        False,
+        False,
+        SetDistance.normal,
+      ))
+      can_sends.append(dnga_create_brake_command(
+        self.packer,
+        BrakeState.DISABLED,
+        0.0,
+        200,
+        self.frame // CarControllerParams.ACC_STEP % 8,
+      ))
+      can_sends.append(dnga_create_hud(
+        self.packer,
+        CS.out.cruiseState.available and CS.lkas_latch,
+        False,
+        hud_control.leftLaneVisible,
+        hud_control.rightLaneVisible,
+        self.stockLdw,
+        CS.stock_fcw,
+        CS.stock_aeb,
+        CS.stock_adas_frontDepartureHUD,
+        CS.stock_lkc_off,
+        CS.stock_fcw_off,
+      ))
+
+    self.last_steer = 0
+    self.last_normalized_torque = 0.0
+    self.reported_accel = 0.0
+    self.reported_speed = 0.0
+    self.steer_rate_limited = False
+    self.last_candidate = tuple(can_sends)
+
+    new_actuators = actuators.as_builder()
+    new_actuators.torque = 0.0
+    new_actuators.torqueOutputCan = 0.0
+    new_actuators.accel = 0.0
+    new_actuators.speed = 0.0
+
+    self.frame += 1
+    return new_actuators, can_sends
 
   def _remember_sent_reference(self, command, CS, accel_data):
     """Remember the packed candidate target. This is not an ECU acknowledgement."""
@@ -226,6 +291,10 @@ class CarController(CarControllerBase):
     actuators = CC.actuators
     pcm_cancel_cmd = bool(CC.cruiseControl.cancel)
     hud_control = CC.hudControl
+
+    if os.getenv("DNGA_PREV11_PASSIVE_DIAG") == "1":
+      return self._update_pre_v11_passive_diag(actuators, CS, hud_control)
+
     can_sends = []
 
     # Advance both the limiter and its history only on actual steering slots.
