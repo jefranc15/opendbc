@@ -23,6 +23,7 @@ from opendbc.car.dnga.longitudinal import (
   V62_TARGET_HORIZON_S,
 )
 from opendbc.car.dnga.rx_clock import rx_age
+from opendbc.car.dnga.longitudinal_v50_legacy import LongitudinalCommand
 from opendbc.car.dnga.stock_release_observer import compare as compare_stock_release
 from opendbc.car.dnga.values import BrakeState, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
@@ -136,6 +137,33 @@ class CarController(CarControllerBase):
 
     self.frame += 1
     return new_actuators, can_sends
+
+  @staticmethod
+  def _neutral_longitudinal_fallback(longitudinal_enabled, CS, pcm_cancel_cmd):
+    """Keep the blocked factory camera IDs alive without granting drive authority.
+
+    A temporarily missing/stale planner while the ACC session is otherwise
+    healthy keeps READY framing at current speed, with both propulsion/decel
+    mode bits clear. Cancel, driver brake, invalid CAN, or disengagement uses
+    fully disabled framing. Gas override may preserve the visible ACC session,
+    but never asserts IS_ACCEL.
+    """
+    session_continuity = bool(
+      longitudinal_enabled
+      and CS.out.cruiseState.enabled
+      and CS.out.canValid
+      and not pcm_cancel_cmd
+      and not CS.out.brakePressed
+    )
+    if session_continuity:
+      return LongitudinalCommand(
+        True, False, float(CS.out.vEgo), False, False,
+        BrakeState.READY, 0.0, 200,
+      )
+    return LongitudinalCommand(
+      False, False, 0.0, False, False,
+      BrakeState.DISABLED, 0.0, 200,
+    )
 
   def _remember_sent_reference(self, command, CS, accel_data):
     """Remember the packed candidate target. This is not an ECU acknowledgement."""
@@ -325,6 +353,13 @@ class CarController(CarControllerBase):
       snapshot=CC.dngaPlan,
     )
 
+    neutral_fallback = False
+    if command is None and self.frame % CarControllerParams.ACC_STEP == 0:
+      neutral_fallback = True
+      command = self._neutral_longitudinal_fallback(
+        longitudinal_enabled, CS, pcm_cancel_cmd,
+      )
+
     if command is not None:
       before_interlock = (
         bool(command.enabled), bool(command.is_accel), bool(command.is_decel),
@@ -333,8 +368,9 @@ class CarController(CarControllerBase):
       )
       command = self._apply_brake_propulsion_interlock(command, CS, self.frame)
 
-      if (self.longitudinal.motion.inhibit_drive and command.brake_state == BrakeState.READY
-          and command.is_accel):
+      motion = getattr(self.longitudinal, "motion", None)
+      if (not neutral_fallback and motion is not None and motion.inhibit_drive
+          and command.brake_state == BrakeState.READY and command.is_accel):
         command.is_accel = False
         command.speed = min(command.speed, float(CS.out.vEgo))
         self.longitudinal.speed_offset = min(0., self.longitudinal.speed_offset)
@@ -357,8 +393,14 @@ class CarController(CarControllerBase):
       can_sends.extend((accel_can, brake_can, hud_can))
 
       # Current opendbc tuples are (address, data, bus), not DP 0.8.13's layout.
-      self._remember_sent_reference(command, CS, accel_can[1])
-      self._record_longitudinal_output(command, accel_can[1], brake_can[1], CS.out.vEgo)
+      # A fallback is continuity framing only. Never feed it into the braking
+      # target/recovery history or report it as an applied actuator request.
+      if neutral_fallback:
+        self.reported_speed = 0.0
+        self.reported_accel = 0.0
+      else:
+        self._remember_sent_reference(command, CS, accel_can[1])
+        self._record_longitudinal_output(command, accel_can[1], brake_can[1], CS.out.vEgo)
 
       signature = (
         getattr(self.longitudinal, "v62_phase", None), int(command.brake_state),
@@ -387,6 +429,7 @@ class CarController(CarControllerBase):
             "before_interlock": before_interlock,
             "can_candidates_generated": bool(can_sends),
             "can_candidate_count": len(can_sends),
+            "neutral_fallback": neutral_fallback,
             "motion_source": getattr(motion, "source", None),
             "speed_source": getattr(motion, "speed_source", None),
             "motion_reason": getattr(motion, "reason", None),
