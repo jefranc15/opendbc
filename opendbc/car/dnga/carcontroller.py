@@ -426,6 +426,24 @@ class CarController(CarControllerBase):
           or self.frame % CarControllerParams.ACC_STEP == 0):
       self.reported_speed = self.reported_accel = 0.0
 
+    if (command is None and not longitudinal_enabled and
+        self.frame % CarControllerParams.ACC_STEP == 0):
+      # Keep the camera replacement frames alive with neutral values.
+      can_sends.append(dnga_create_accel_command(
+        self.packer, CS.cruise_speed, CS.out.cruiseState.available,
+        False, False, 0.0, False, False, set_distance,
+      ))
+      can_sends.append(dnga_create_brake_command(
+        self.packer, BrakeState.DISABLED, 0.0, 200,
+        self.frame // CarControllerParams.ACC_STEP % 8,
+      ))
+      can_sends.append(dnga_create_hud(
+        self.packer, CS.out.cruiseState.available and CS.lkas_latch, enabled,
+        hud_control.leftLaneVisible, hud_control.rightLaneVisible, self.stockLdw,
+        CS.stock_fcw, CS.stock_aeb, CS.stock_adas_frontDepartureHUD,
+        CS.stock_lkc_off, CS.stock_fcw_off,
+      ))
+
     self.last_candidate = tuple(can_sends)
     new_actuators = actuators.as_builder()
     # Preserve openpilot's torque convention. The DNGA wire field has opposite sign.
