@@ -426,8 +426,7 @@ class CarController(CarControllerBase):
           or self.frame % CarControllerParams.ACC_STEP == 0):
       self.reported_speed = self.reported_accel = 0.0
 
-    if (command is None and not longitudinal_enabled and
-        self.frame % CarControllerParams.ACC_STEP == 0):
+    if command is None and self.frame % CarControllerParams.ACC_STEP == 0:
       # Keep the camera replacement frames alive with neutral values.
       can_sends.append(dnga_create_accel_command(
         self.packer, CS.cruise_speed, CS.out.cruiseState.available,
