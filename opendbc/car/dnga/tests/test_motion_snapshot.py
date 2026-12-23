@@ -52,6 +52,19 @@ class TestMotionSnapshot(unittest.TestCase):
     self.now += 51_000_000
     self.assertIsNone(self.resolve())
 
+  def test_observed_g8_planner_cadence_is_accepted(self):
+    p = self.cc.dngaPlan
+    p.context.radarMonoTime = self.now - 180_000_000
+    p.context.radarModelMonoTime = self.now - 190_000_000
+    p.modelMonoTime = self.now - 120_000_000
+    p.planMonoTime = self.now - 20_000_000
+    p.controlMonoTime = self.now - 10_000_000
+    self.assertIsNotNone(self.resolve())
+
+    p.context.radarMonoTime = self.now - 210_000_000
+    p.context.radarModelMonoTime = self.now - 220_000_000
+    self.assertIsNone(self.resolve())
+
   def test_e2e_without_mpc_context_cannot_become_a_turn(self):
     self.cc.dngaPlan.source = "e2e"
     self.cc.dngaPlan.context.mpcSource = ""
@@ -86,11 +99,14 @@ class TestMotionSnapshot(unittest.TestCase):
         self.now += 100_000_000
       out, frames = controller.update(self.cc.as_reader(), structs.CarControlSP(), cs, self.now)
       acc = [data for addr, data, _ in frames if addr == 0x273]
-      self.assertEqual(len(acc), int(i in (0, 5, 10)))
+      self.assertEqual(len(acc), int(i in (0, 5, 10, 15)))
       if i == 5:
         self.assertFalse(acc[0][4] & 0x40)
         self.assertEqual(controller.longitudinal.motion.lead_index, 1)
       if i == 15:
-        self.assertFalse(controller.longitudinal.prev_enabled)
+        # A transient stale snapshot keeps neutral fallback framing but does
+        # not tear down the engaged longitudinal state.
+        self.assertTrue(controller.longitudinal.prev_enabled)
+        self.assertEqual(controller.longitudinal.motion.lead_index, 1)
         self.assertEqual(out.accel, 0.)
       self.now += 10_000_000

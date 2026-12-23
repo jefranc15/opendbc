@@ -16,7 +16,9 @@ class TestOutputs(unittest.TestCase):
       resolver.return_value.resolve.return_value = None
     out = structs.CarState()
     out.canValid = True
-    self.cs = SimpleNamespace(out=out, lkas_latch=True)
+    self.cs = SimpleNamespace(out=out, cruise_speed=15., lkas_latch=True,
+                              stock_fcw=False, stock_aeb=False, stock_adas_frontDepartureHUD=False,
+                              stock_lkc_off=False, stock_fcw_off=False)
     self.cc = structs.CarControl()
     self.cc.enabled = self.cc.latActive = True
     self.cc.actuators.torque = 1.

@@ -5,6 +5,19 @@ import time
 
 from opendbc.car.dnga.values import LongitudinalParams as P
 
+# The LG G8 planner/radar cadence is jittery: each longitudinalPlan is reused
+# across several 100 Hz control frames while its captured radar context ages.
+# Observed age at control time: radar p99 ~106 ms / max ~150 ms, model max
+# ~109 ms, radarModel max ~165 ms. The original 100/100/150 ms bounds rejected
+# ~3.8% of control frames, which reset the longitudinal state every few hundred
+# milliseconds. Keep hard upper bounds, but allow the observed cadence.
+MAX_CONTROL_AGE_NS = 50_000_000
+MAX_RADAR_AGE_NS = 200_000_000
+MAX_MODEL_AGE_NS = 150_000_000
+MAX_RADAR_MODEL_AGE_NS = 200_000_000
+MAX_MODEL_RADAR_MODEL_SKEW_NS = 150_000_000
+MAX_PLAN_WATCHDOG_FRAMES = 20
+
 
 @dataclass(frozen=True)
 class Motion:
@@ -58,9 +71,12 @@ class MotionResolver:
       if not (0 < radar_model_stamp <= radar_stamp <= stamp <= control_stamp <= now_ns
               and 0 < model_stamp <= stamp and control_stamp >= self.last_control_stamp):
         return None
-      if (now_ns - control_stamp > 50_000_000 or now_ns - radar_stamp > 100_000_000
-          or now_ns - model_stamp > 100_000_000 or now_ns - radar_model_stamp > 150_000_000
-          or abs(model_stamp - radar_model_stamp) > 100_000_000 or plan.requested != requested):
+      if (now_ns - control_stamp > MAX_CONTROL_AGE_NS
+          or now_ns - radar_stamp > MAX_RADAR_AGE_NS
+          or now_ns - model_stamp > MAX_MODEL_AGE_NS
+          or now_ns - radar_model_stamp > MAX_RADAR_MODEL_AGE_NS
+          or abs(model_stamp - radar_model_stamp) > MAX_MODEL_RADAR_MODEL_SKEW_NS
+          or plan.requested != requested):
         return None
       self.last_control_stamp = control_stamp
 

@@ -13,7 +13,7 @@ from opendbc.car.dnga.dnga_hybrid_feedback import (
 )
 from opendbc.car.dnga.longitudinal_op_only import LongitudinalController as OpenpilotOnlyLongitudinalController
 from opendbc.car.dnga.values import BrakeState, CarControllerParams, LongitudinalParams as P
-from opendbc.car.dnga.dnga_motion import MotionResolver
+from opendbc.car.dnga.dnga_motion import MAX_PLAN_WATCHDOG_FRAMES, MotionResolver
 
 
 # V5.0 normal moving brake -> coast policy.
@@ -407,18 +407,30 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
     return command
 
   def update(self, enabled, CS, frame, accel, pcm_cancel_cmd, lead, active=False, motion=None, now_nanos=0, *, set_distance: int, snapshot=None):
-    """Evaluate one fresh controls snapshot; never reuse a prior motion request."""
+    """Evaluate one fresh controls snapshot; never reuse a prior motion request.
+
+    Only ACC slots need a longitudinal decision. Judging snapshot validity on
+    every 100 Hz control frame made a single stale planner/radar sample reset
+    lead trust, SNG/HOLD, and the brake ramp. Missing/stale snapshots now skip
+    only that ACC slot (the caller emits neutral framing) without tearing down
+    engagement-local state; real session exits still reset at the next ACC slot.
+    """
+    if frame % CarControllerParams.ACC_STEP:
+      return None
     if motion is None:
       motion = self.motion_resolver.resolve(CS.out, accel, now_nanos, snapshot)
     out = CS.out
-    permitted = (enabled and active and out.canValid and out.cruiseState.enabled
-                 and not (pcm_cancel_cmd or out.brakePressed)
-                 and motion is not None and motion.requested == accel
-                 and motion.stamp >= self.last_plan_stamp and motion.radar_stamp >= self.last_radar_stamp)
-    if not permitted:
+    session_permitted = (enabled and active and out.canValid and out.cruiseState.enabled
+                         and not (pcm_cancel_cmd or out.brakePressed))
+    if not session_permitted:
       if self.prev_enabled:
         self._reset(frame, 0.)
       self.prev_enabled = False
+      return None
+    if (motion is None or motion.requested != accel
+        or motion.stamp < self.last_plan_stamp or motion.radar_stamp < self.last_radar_stamp):
+      # Transient missing/stale/mismatched planner snapshot. Do not reuse a
+      # prior request (return None), but preserve the held longitudinal state.
       return None
     self.kinematic_last_a_ego = float(out.aEgo)
     if not self.prev_enabled:
@@ -426,8 +438,6 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
       self.block_brake_until_frame = frame + 50
       self.low_speed_guard_until_frame = frame + P.LOW_SPEED_ENGAGEMENT_GUARD_FRAMES
     self.prev_enabled = True
-    if frame % CarControllerParams.ACC_STEP:
-      return None
 
     self.new_plan = motion.stamp > self.last_plan_stamp
     self.new_radar = motion.radar_stamp > self.last_radar_stamp
@@ -436,7 +446,7 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
       self.last_plan_stamp, self.plan_frame = motion.stamp, frame
     if self.new_radar:
       self.last_radar_stamp, self.radar_frame = motion.radar_stamp, frame
-    if frame - min(self.plan_frame, self.radar_frame) > 10:
+    if frame - min(self.plan_frame, self.radar_frame) > MAX_PLAN_WATCHDOG_FRAMES:
       self._reset(frame, 0.)
       self.prev_enabled = False
       return None
