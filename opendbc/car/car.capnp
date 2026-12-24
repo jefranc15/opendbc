@@ -358,6 +358,36 @@ struct CarControl {
   cruiseControl @4 :CruiseControl;
   hudControl @5 :HUDControl;
 
+  # Optional DNGA input captured with the actuator request. Zero stamps are invalid.
+  dngaPlan @18 :DngaPlan;
+
+  struct DngaContext {
+    mpcSource @0 :Text;
+    speedSource @1 :Text;
+    turnSpeed @2 :Float32;
+    radarMonoTime @3 :UInt64;
+    radarModelMonoTime @4 :UInt64;
+    leadValid @5 :Bool;
+    dRel @6 :Float32;
+    vRel @7 :Float32;
+  }
+
+  struct DngaPlan {
+    context @0 :DngaContext;
+    planMonoTime @1 :UInt64;
+    controlMonoTime @2 :UInt64;
+    modelMonoTime @3 :UInt64;
+    source @4 :Text;
+    speeds @5 :List(Float32);
+    accels @6 :List(Float32);
+    aTarget @7 :Float32;
+    shouldStop @8 :Bool;
+    allowThrottle @9 :Bool;
+    forceDecel @10 :Bool;
+    pidTerms @11 :List(Float32);
+    requested @12 :Float32;
+  }
+
   struct Actuators {
     # lateral commands, mutually exclusive
     torque @2: Float32;  # [0.0, 1.0]

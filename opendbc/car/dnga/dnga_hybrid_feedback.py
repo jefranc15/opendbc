@@ -1,21 +1,31 @@
 """DNGA hybrid/brake feedback decoding.
 
 The engineering meaning of the raw torque-related fields is not yet
-Techstream-validated, so 0x275 torque request, 0x2C9, 0x12A, and 0x125 remain
-logging/diagnostic inputs only. The separately observed brake-specific fields
+Techstream-validated, so 0x275 torque request, 0x2C9, 0x12A, and 0x125 are
+used to constrain handoff. The offline candidate evaluates a separate
+bounded restart for coherent positive readings. The separately observed brake-specific fields
 (0x275 brake request and 0x08C friction) may be used only as a physical-braking
 veto during brake-to-propulsion handoff. They never size hydraulic braking or
 shape the 0x273 target.
 """
 
+from opendbc.car.dnga.rx_clock import rx_age
+
 HYBRID_FEEDBACK_MAX_AGE_FRAMES = 25  # 0.25 s at the 100 Hz car loop
-HYBRID_TORQUE_RELEASE_MIN_RAW = -100  # legacy telemetry classification only
+HYBRID_TORQUE_RELEASE_MIN_RAW = -100  # legacy telemetry range
 HYBRID_TORQUE_RELEASE_MIN_11BIT = -8
 HYBRID_TORQUE_RELEASE_MAX_RAW = 1000
 HYBRID_TORQUE_RELEASE_MAX_11BIT = 82
 HYBRID_BRAKE_REQUEST_CLEAR_MIN = -100  # 0x275 word 0; active is ~-500..
 HYBRID_FRICTION_CLEAR_MAX = 0  # 0x08C byte 2 stock handoff value
-HYBRID_ACTUAL_12A_MAX_ERROR = 400  # telemetry plausibility only
+# V6.3 uses the four unvalidated torque-related fields only as a conservative
+# post-brake propulsion veto.  C7 observed 0x275/0x125 clear first after Cancel,
+# followed by 0x12A/0x2C9 about 0.3 s later.  Zero is therefore the only
+# evidence-backed neutral boundary shared by all four fields.  These limits do
+# not size braking, request torque, or claim that any field is wheel torque.
+HYBRID_PROPULSION_CLEAR_MAX_RAW = 0
+HYBRID_PROPULSION_CLEAR_MAX_11BIT = 0
+HYBRID_ACTUAL_12A_MAX_ERROR = 400  # feedback plausibility
 HYBRID_12A_125_MAX_ERROR = 100
 
 
@@ -87,6 +97,9 @@ def apply_hybrid_feedback_frame(car_state, frame, addr, dat):
   """Decode one bus-1 frame into CarState and stamp its 100 Hz frame age."""
   decoded = decode_hybrid_feedback_frame(addr, dat)
   if decoded is None:
+    # An invalid new observation immediately revokes the previous one.
+    if addr in (0x275, 0x2C9, 0x12A, 0x125, 0x08C):
+      setattr(car_state, "hybrid_feedback_rx_frame_{:03x}".format(addr), -1000000)
     return False
   for field, value in decoded.items():
     setattr(car_state, field, value)
@@ -101,7 +114,7 @@ def hybrid_feedback_snapshot(car_state, frame):
   fresh = True
   for suffix in ("275", "2c9", "12a", "125", "08c"):
     rx_frame = int(getattr(car_state, "hybrid_feedback_rx_frame_{}".format(suffix), -1000000))
-    age = frame - rx_frame
+    age = rx_age(car_state, int(suffix, 16), rx_frame, frame)
     ages[suffix] = age
     fresh = fresh and 0 <= age <= HYBRID_FEEDBACK_MAX_AGE_FRAMES
 
@@ -123,6 +136,12 @@ def hybrid_feedback_snapshot(car_state, frame):
     and HYBRID_TORQUE_RELEASE_MIN_11BIT <= torque_12a <= HYBRID_TORQUE_RELEASE_MAX_11BIT
     and HYBRID_TORQUE_RELEASE_MIN_11BIT <= torque_125 <= HYBRID_TORQUE_RELEASE_MAX_11BIT
   )
+  propulsion_clear = (
+    torque_request <= HYBRID_PROPULSION_CLEAR_MAX_RAW
+    and torque_actual <= HYBRID_PROPULSION_CLEAR_MAX_RAW
+    and torque_12a <= HYBRID_PROPULSION_CLEAR_MAX_11BIT
+    and torque_125 <= HYBRID_PROPULSION_CLEAR_MAX_11BIT
+  )
 
   return {
     "ages": ages,
@@ -130,6 +149,7 @@ def hybrid_feedback_snapshot(car_state, frame):
     "consistent": bool(consistent),
     "brakes_clear": bool(brakes_clear),
     "torque_ramp_ready": bool(torque_ramp_ready),
+    "propulsion_clear": bool(propulsion_clear),
     "brake_request": brake_request,
     "torque_request": torque_request,
     "torque_actual": torque_actual,
@@ -162,3 +182,53 @@ def hybrid_brake_feedback_state(snapshot):
     )
   )
   return bool(fresh), active
+
+
+def hybrid_propulsion_feedback_state(snapshot):
+  """Return (fresh, clear, positive) for the four veto-only observations.
+
+  The raw fields are not engineering-unit torque measurements.  This helper is
+  intentionally one-sided: it can delay a brake-to-propulsion handoff, but it
+  cannot create braking or propulsion authority.
+  """
+  ages = snapshot.get("ages", {})
+  fresh = all(
+    0 <= int(ages.get(suffix, 1000000)) <= HYBRID_FEEDBACK_MAX_AGE_FRAMES
+    for suffix in ("275", "2c9", "12a", "125")
+  )
+  values = (
+    int(snapshot.get("torque_request", 0)),
+    int(snapshot.get("torque_actual", 0)),
+    int(snapshot.get("torque_12a", 0)),
+    int(snapshot.get("torque_125", 0)),
+  )
+  clear = bool(fresh and snapshot.get("propulsion_clear", False))
+  positive = bool(fresh and any(value > 0 for value in values))
+  return bool(fresh), clear, positive
+
+
+
+def residual_values(snapshot):
+  return tuple(snapshot[k] for k in ('torque_request', 'torque_actual', 'torque_12a', 'torque_125'))
+
+
+def stable_residual(snapshot, anchor):
+  """Experimental classification in raw counts, never a calibrated torque.
+
+  Require four positive, mutually consistent channels. Limit disagreement
+  and total drift from the first qualifying observation to one tenth of the
+  existing telemetry band. A moving baseline could disguise a steady rise.
+  """
+  if not snapshot['fresh'] or not snapshot['consistent'] or not snapshot['torque_ramp_ready']:
+    return False
+  q, actual, a12, a125 = values = residual_values(snapshot)
+  raw = HYBRID_TORQUE_RELEASE_MAX_RAW // 10
+  small = HYBRID_TORQUE_RELEASE_MAX_11BIT // 10
+  if (min(values) <= 0 or abs(q - actual) > raw or abs(a12 - a125) > small
+      or snapshot['actual_12a_error'] > raw):
+    return False
+  # Also reject rapid growth from a small initial value. The paired
+  # signals are quantized at roughly 12:1 in these recordings.
+  return anchor is None or all(abs(v - base) <= min(limit, max(quantum, base / 4.))
+                               for v, base, limit, quantum in
+                               zip(values, anchor, (raw, raw, small, small), (12, 12, 1, 1)))

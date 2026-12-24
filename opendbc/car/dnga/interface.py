@@ -61,9 +61,12 @@ class CarInterface(CarInterfaceBase):
     return ret
 
   def update(self, can_packets):
-    # The current generic interface passes parsed CAN only to CarState. Preserve
-    # the old port's raw bus-1 HEV and bus-2 stock-ACC observers before parsing.
     self.CS.update_raw_can(can_packets, self.frame)
-    ret = super().update(can_packets)
+    ret, ret_sp = super().update(can_packets)
+
+    stamps = ((0x1A0, self.CS.speed_rx_frame), (0x0A1, self.CS.brake_rx_frame),
+              (0x277, self.CS.gas_rx_frame_277))
+    ret.canValid = bool(ret.canValid and all(self.CS.rx_clock.age(addr, stamp) <= 10 for addr, stamp in stamps))
+    self.CS.out = ret
     self.frame += 1
-    return ret
+    return ret, ret_sp
