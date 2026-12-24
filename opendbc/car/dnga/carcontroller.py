@@ -359,8 +359,37 @@ class CarController(CarControllerBase):
             getattr(CS, "v61_camera_acc", None), command, brake_feedback,
             float(CS.out.vEgo), rpm, clock=clock,
           )
+          op_brake_active = bool(
+            command.enabled and command.brake_state in (BrakeState.BRAKING, BrakeState.CREEPING, BrakeState.HOLD)
+          )
+          op_brake_strength = (
+            max(0.0, (200 - (int(command.magnitude) & 0xFF)) / 100.0)
+            if command.brake_state in (BrakeState.BRAKING, BrakeState.CREEPING, BrakeState.HOLD) else 0.0
+          )
+          brake_feedback_fresh, physical_braking = brake_feedback
+          torque_values = (
+            int(feedback.get("torque_request", 0)),
+            int(feedback.get("torque_actual", 0)),
+            int(feedback.get("torque_12a", 0)),
+            int(feedback.get("torque_125", 0)),
+          )
+          torque_positive_count = sum(value > 0 for value in torque_values)
+          hev_brake_word_nonneg = int(feedback.get("brake_request", 0)) >= 0
           diagnostic.update({
-            "diagnostic_schema": 8,
+            "diagnostic_schema": 9,
+            "op_brake_active": op_brake_active,
+            "op_brake_strength": round(float(op_brake_strength), 3),
+            "hev_brake_word_nonneg": bool(hev_brake_word_nonneg),
+            "hev_brake_word_clear": bool(
+              feedback.get("fresh", False) and hev_brake_word_nonneg and feedback.get("brakes_clear", False)
+            ),
+            "hev_torque_positive_count": int(torque_positive_count),
+            "hev_positive_torque_while_op_braking": bool(
+              op_brake_active and feedback.get("fresh", False) and torque_positive_count > 0
+            ),
+            "hev_brake_clear_while_op_braking": bool(
+              op_brake_active and brake_feedback_fresh and not physical_braking
+            ),
             "planner_source": getattr(motion, "planner_source", None),
             "drive_inhibited": getattr(motion, "inhibit_drive", False),
             "candidate": "v11.0-sunnypilot",
